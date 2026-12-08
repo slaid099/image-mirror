@@ -2,6 +2,7 @@ FROM alpine:3.21
 
 RUN apk add --no-cache curl ca-certificates
 WORKDIR /workspace/ComfyUI/models
+RUN mkdir -p diffusion_models text_encoders vae
 
 # Ming Image 0.2 Design diffusion model.
 RUN curl -fL --retry 5 --retry-all-errors \

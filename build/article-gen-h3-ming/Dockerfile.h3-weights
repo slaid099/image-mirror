@@ -2,6 +2,7 @@ FROM alpine:3.21
 
 RUN apk add --no-cache curl ca-certificates
 WORKDIR /workspace/ComfyUI/models
+RUN mkdir -p diffusion_models text_encoders vae
 
 # MiniMax H3 DiT, 20,979,314,802 bytes in three layers below the GHCR limit.
 RUN curl -fL --retry 5 --retry-all-errors --range 0-8589934591 \
