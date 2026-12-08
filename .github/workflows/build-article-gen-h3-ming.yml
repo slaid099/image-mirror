@@ -12,6 +12,10 @@ jobs:
     name: article-gen:h3ming
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    env:
+      GHCR_PAT: ${{ secrets.GHCR_PAT }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -19,28 +23,101 @@ jobs:
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift \
+            /usr/local/.ghcup /usr/local/julia* /usr/lib/jvm /opt/az \
+            /opt/microsoft /usr/local/aws-cli /usr/local/share/powershell \
+            /usr/local/lib/node_modules
           sudo apt-get clean
+          sudo swapoff -a || true
+          sudo rm -f /swapfile
+          sudo docker system prune -af || true
           df -h /
 
-      - name: Build image
-        run: |
-          docker build \
-            -f build/article-gen-h3-ming/Dockerfile \
-            -t ghcr.io/slaid099/article-gen:h3ming \
-            -t ${{ secrets.DOCKERHUB_USERNAME }}/article-gen:h3ming .
-
-      - name: Show image size
-        run: docker image ls ghcr.io/slaid099/article-gen:h3ming
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
 
       - name: Login to GHCR
-        run: docker login ghcr.io -u slaid099 -p ${{ secrets.GHCR_PAT }}
-
-      - name: Push to GHCR
-        run: docker push ghcr.io/slaid099/article-gen:h3ming
+        run: docker login ghcr.io -u slaid099 -p "$GHCR_PAT"
 
       - name: Login to Docker Hub
-        run: docker login docker.io -u ${{ secrets.DOCKERHUB_USERNAME }} -p ${{ secrets.DOCKERHUB_TOKEN }}
+        run: docker login docker.io -u "$DOCKERHUB_USERNAME" -p "$DOCKERHUB_TOKEN"
 
-      - name: Push to Docker Hub
-        run: docker push ${{ secrets.DOCKERHUB_USERNAME }}/article-gen:h3ming
+      - name: Self-test OCI manifest merge
+        run: |
+          set -e
+          TEST_TAGS=(
+            "ghcr.io/slaid099/article-gen:h3ming-merge-test-runtime"
+            "docker.io/${DOCKERHUB_USERNAME}/article-gen:h3ming-merge-test-runtime"
+          )
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --push -t "${TEST_TAGS[0]}" -t "${TEST_TAGS[1]}" - <<'EOF'
+          FROM alpine:3.21
+          RUN echo runtime > /runtime.txt
+          CMD ["cat", "/runtime.txt"]
+          EOF
+          TEST_TAGS=(
+            "ghcr.io/slaid099/article-gen:h3ming-merge-test-h3"
+            "docker.io/${DOCKERHUB_USERNAME}/article-gen:h3ming-merge-test-h3"
+          )
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --push -t "${TEST_TAGS[0]}" -t "${TEST_TAGS[1]}" - <<'EOF'
+          FROM alpine:3.21
+          RUN mkdir -p /models && echo h3 > /models/h3.txt
+          EOF
+          TEST_TAGS=(
+            "ghcr.io/slaid099/article-gen:h3ming-merge-test-ming"
+            "docker.io/${DOCKERHUB_USERNAME}/article-gen:h3ming-merge-test-ming"
+          )
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --push -t "${TEST_TAGS[0]}" -t "${TEST_TAGS[1]}" - <<'EOF'
+          FROM alpine:3.21
+          RUN mkdir -p /models && echo ming > /models/ming.txt
+          EOF
+          python3 build/article-gen-h3-ming/merge_manifests.py \
+            --registry both \
+            --runtime-tag h3ming-merge-test-runtime \
+            --h3-tag h3ming-merge-test-h3 \
+            --ming-tag h3ming-merge-test-ming \
+            --target-tag h3ming-merge-test-final \
+            --h3-layers 1 --ming-layers 1
+          docker pull -q ghcr.io/slaid099/article-gen:h3ming-merge-test-final
+          docker run --rm ghcr.io/slaid099/article-gen:h3ming-merge-test-final \
+            sh -c 'cat /runtime.txt /models/h3.txt /models/ming.txt'
+
+      - name: Build and push runtime
+        run: |
+          set -e
+          docker buildx build --platform linux/amd64 \
+            --provenance=false --sbom=false --push \
+            -t ghcr.io/slaid099/article-gen:h3ming-runtime \
+            -t "docker.io/${DOCKERHUB_USERNAME}/article-gen:h3ming-runtime" \
+            -f build/article-gen-h3-ming/Dockerfile .
+          docker buildx prune -af
+
+      - name: Build and push H3 weights
+        run: |
+          set -e
+          (while true; do sleep 60; df -h / | tail -1; done) &
+          MONITOR_PID=$!
+          trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
+          docker buildx build --platform linux/amd64 \
+            --provenance=false --sbom=false --push \
+            -t ghcr.io/slaid099/article-gen:h3ming-h3-weights \
+            -t "docker.io/${DOCKERHUB_USERNAME}/article-gen:h3ming-h3-weights" \
+            -f build/article-gen-h3-ming/Dockerfile.h3-weights .
+          docker buildx prune -af
+
+      - name: Build and push Ming weights
+        run: |
+          set -e
+          docker buildx build --platform linux/amd64 \
+            --provenance=false --sbom=false --push \
+            -t ghcr.io/slaid099/article-gen:h3ming-ming-weights \
+            -t "docker.io/${DOCKERHUB_USERNAME}/article-gen:h3ming-ming-weights" \
+            -f build/article-gen-h3-ming/Dockerfile.ming-weights .
+          docker buildx prune -af
+
+      - name: Publish combined h3ming manifest
+        run: |
+          python3 build/article-gen-h3-ming/merge_manifests.py --registry both
+          docker buildx imagetools inspect ghcr.io/slaid099/article-gen:h3ming

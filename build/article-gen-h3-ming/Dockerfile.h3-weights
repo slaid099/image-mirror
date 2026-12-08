@@ -1,0 +1,41 @@
+FROM alpine:3.21
+
+RUN apk add --no-cache curl ca-certificates
+WORKDIR /workspace/ComfyUI/models
+
+# MiniMax H3 DiT, 20,979,314,802 bytes in three layers below the GHCR limit.
+RUN curl -fL --retry 5 --retry-all-errors --range 0-8589934591 \
+    -o diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors.part00 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/a70325ac34ca5c0c83df578bb5e02237460c1d8d/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors" \
+    && test "$(stat -c%s diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors.part00)" -eq 8589934592
+RUN curl -fL --retry 5 --retry-all-errors --range 8589934592-17179869183 \
+    -o diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors.part01 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/a70325ac34ca5c0c83df578bb5e02237460c1d8d/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors" \
+    && test "$(stat -c%s diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors.part01)" -eq 8589934592
+RUN curl -fL --retry 5 --retry-all-errors --range 17179869184-20979314801 \
+    -o diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors.part02 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/a70325ac34ca5c0c83df578bb5e02237460c1d8d/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors" \
+    && test "$(stat -c%s diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors.part02)" -eq 3799445618
+
+# Qwen3-VL text encoder, 27,141,342,152 bytes in four layers.
+RUN curl -fL --retry 5 --retry-all-errors --range 0-8589934591 \
+    -o text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part00 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/4b53a35191437de05370da548e59aeabe2a5a09a/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors" \
+    && test "$(stat -c%s text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part00)" -eq 8589934592
+RUN curl -fL --retry 5 --retry-all-errors --range 8589934592-17179869183 \
+    -o text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part01 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/4b53a35191437de05370da548e59aeabe2a5a09a/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors" \
+    && test "$(stat -c%s text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part01)" -eq 8589934592
+RUN curl -fL --retry 5 --retry-all-errors --range 17179869184-25769803775 \
+    -o text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part02 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/4b53a35191437de05370da548e59aeabe2a5a09a/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors" \
+    && test "$(stat -c%s text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part02)" -eq 8589934592
+RUN curl -fL --retry 5 --retry-all-errors --range 25769803776-27141342151 \
+    -o text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part03 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/4b53a35191437de05370da548e59aeabe2a5a09a/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors" \
+    && test "$(stat -c%s text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part03)" -eq 1371538376
+
+RUN curl -fL --retry 5 --retry-all-errors \
+    -o vae/minimax_h3_image_vae_fp16.safetensors \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/a70325ac34ca5c0c83df578bb5e02237460c1d8d/vae/minimax_h3_image_vae_fp16.safetensors" \
+    && test "$(stat -c%s vae/minimax_h3_image_vae_fp16.safetensors)" -eq 1168505312
