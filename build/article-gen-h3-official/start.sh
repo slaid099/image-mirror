@@ -28,6 +28,13 @@ join_model() {
     fi
 }
 
+if [ "${1:-}" = "verify" ]; then
+    echo "--- Verifying baked model parts as a stream ---"
+    python3 /usr/local/bin/verify_h3_weights.py --allow-parts
+    echo "--- Baked image verification passed ---"
+    exit 0
+fi
+
 join_model \
     /workspace/ComfyUI/models/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors \
     20979314802
@@ -39,11 +46,6 @@ echo "--- Verifying baked model weights ---"
 python3 /usr/local/bin/verify_h3_weights.py
 rm -f /workspace/ComfyUI/models/diffusion_models/*.part?? \
     /workspace/ComfyUI/models/text_encoders/*.part??
-
-if [ "${1:-}" = "verify" ]; then
-    echo "--- Baked image verification passed ---"
-    exit 0
-fi
 
 cd /workspace/ComfyUI
 echo "--- Starting ComfyUI (offline) ---"
