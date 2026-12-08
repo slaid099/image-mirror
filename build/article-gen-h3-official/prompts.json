@@ -1,0 +1,12 @@
+[
+  {"id": "01-living-room", "prompt": "Typical Russian apartment living room. Russian woman around 40, alone in the frame.", "seed": 60001},
+  {"id": "02-kitchen", "prompt": "Typical Russian apartment kitchen. Russian woman around 40, alone in the frame.", "seed": 60002},
+  {"id": "03-courtyard", "prompt": "Typical Russian city courtyard. Russian woman around 40, alone in the frame.", "seed": 60003},
+  {"id": "04-park", "prompt": "Typical Russian city park. Russian woman around 40, alone in the frame.", "seed": 60004},
+  {"id": "05-river", "prompt": "Typical Russian river embankment. Russian woman around 40, alone in the frame.", "seed": 60005},
+  {"id": "06-lake", "prompt": "Typical Russian lake shore. Russian woman around 40, alone in the frame.", "seed": 60006},
+  {"id": "07-forest", "prompt": "Typical Russian forest path. Russian woman around 40, alone in the frame.", "seed": 60007},
+  {"id": "08-birch-grove", "prompt": "Typical Russian birch grove. Russian woman around 40, alone in the frame.", "seed": 60008},
+  {"id": "09-field", "prompt": "Typical Russian countryside field. Russian woman around 40, alone in the frame.", "seed": 60009},
+  {"id": "10-dacha", "prompt": "Typical Russian dacha garden. Russian woman around 40, alone in the frame.", "seed": 60010}
+]

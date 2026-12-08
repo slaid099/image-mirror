@@ -1,0 +1,10 @@
+FROM alpine:3.21
+
+RUN apk add --no-cache curl ca-certificates
+WORKDIR /workspace/ComfyUI/models/text_encoders
+
+ARG H3_IMAGE_REVISION=a70325ac34ca5c0c83df578bb5e02237460c1d8d
+RUN curl -fL --retry 5 --retry-all-errors \
+    -o qwen3.5_9b_w4a8_gptq.safetensors \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/${H3_IMAGE_REVISION}/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors" \
+    && echo "4cc6a1543ad2061806da46f35f90cadb4801dcba246c44782cf42ec0feb6407c  qwen3.5_9b_w4a8_gptq.safetensors" | sha256sum -c -

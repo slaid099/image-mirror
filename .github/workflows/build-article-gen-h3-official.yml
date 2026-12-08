@@ -1,0 +1,123 @@
+name: Build article-gen:h3-official
+
+on:
+  workflow_dispatch:
+
+permissions:
+  packages: write
+  contents: read
+
+jobs:
+  build:
+    name: article-gen:h3-official
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GHCR_PAT: ${{ secrets.GHCR_PAT }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift \
+            /usr/local/.ghcup /usr/local/julia* /usr/lib/jvm /opt/az \
+            /opt/microsoft /usr/local/aws-cli /usr/local/share/powershell \
+            /usr/local/lib/node_modules
+          sudo apt-get clean
+          sudo swapoff -a || true
+          sudo rm -f /swapfile
+          sudo docker system prune -af || true
+          df -h /
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        run: docker login ghcr.io -u slaid099 -p "$GHCR_PAT"
+
+      - name: Login to Docker Hub
+        run: docker login docker.io -u "$DOCKERHUB_USERNAME" -p "$DOCKERHUB_TOKEN"
+
+      - name: Self-test three-group OCI merge
+        run: |
+          set -e
+          for group in runtime h3 pe; do
+            docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+              --push \
+              -t "ghcr.io/slaid099/article-gen:h3-official-merge-test-${group}" \
+              -t "docker.io/${DOCKERHUB_USERNAME}/article-gen:h3-official-merge-test-${group}" \
+              - <<EOF
+          FROM alpine:3.21
+          RUN mkdir -p /models && echo ${group} > /models/${group}.txt
+          EOF
+          done
+          python3 build/article-gen-h3-official/merge_h3_official.py \
+            --registry both \
+            --runtime-tag h3-official-merge-test-runtime \
+            --h3-tag h3-official-merge-test-h3 \
+            --pe-tag h3-official-merge-test-pe \
+            --target-tag h3-official-merge-test-final \
+            --h3-layers 1 --pe-layers 1
+          docker pull -q ghcr.io/slaid099/article-gen:h3-official-merge-test-final
+          docker run --rm ghcr.io/slaid099/article-gen:h3-official-merge-test-final \
+            sh -c 'cat /models/runtime.txt /models/h3.txt /models/pe.txt'
+
+      - name: Build and push runtime
+        run: |
+          set -e
+          docker buildx build --platform linux/amd64 \
+            --provenance=false --sbom=false --push \
+            -t ghcr.io/slaid099/article-gen:h3-official-runtime \
+            -t "docker.io/${DOCKERHUB_USERNAME}/article-gen:h3-official-runtime" \
+            -f build/article-gen-h3-official/Dockerfile .
+          docker buildx prune -af
+
+      - name: Build and push Prompt Enhancer weights
+        run: |
+          set -e
+          (while true; do sleep 60; df -h / | tail -1; done) &
+          MONITOR_PID=$!
+          trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
+          docker buildx build --platform linux/amd64 \
+            --provenance=false --sbom=false --push \
+            -t ghcr.io/slaid099/article-gen:h3-official-pe-weights \
+            -t "docker.io/${DOCKERHUB_USERNAME}/article-gen:h3-official-pe-weights" \
+            -f build/article-gen-h3-official/Dockerfile.pe-weights .
+          docker buildx prune -af
+
+      - name: Publish combined h3-official manifest
+        run: |
+          python3 build/article-gen-h3-official/merge_h3_official.py --registry both
+          docker buildx imagetools inspect ghcr.io/slaid099/article-gen:h3-official
+
+      - name: Verify final image contents
+        run: |
+          set -e
+          docker pull -q ghcr.io/slaid099/article-gen:h3-official
+          docker run --rm --entrypoint python3 \
+            ghcr.io/slaid099/article-gen:h3-official \
+            /usr/local/bin/verify_h3_weights.py
+          docker run --rm -i --entrypoint python3 \
+            ghcr.io/slaid099/article-gen:h3-official - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          models = Path('/workspace/ComfyUI/models')
+          assert not list(models.rglob('*ming*')), 'Ming weights leaked into H3 image'
+          workflow = Path(
+              '/workspace/ComfyUI/user/default/workflows/'
+              'image_minimax_h3_image_t2i.json'
+          )
+          assert workflow.is_file(), 'official workflow missing'
+          prompts = json.loads(Path('/workspace/h3-official-prompts.json').read_text())
+          assert len(prompts) == 10, 'expected ten prompts'
+          assert [item['seed'] for item in prompts] == list(range(60001, 60011))
+          assert os.environ['HF_HUB_OFFLINE'] == '1'
+          assert os.environ['TRANSFORMERS_OFFLINE'] == '1'
+          print('H3 official image contents verified')
+          PY
