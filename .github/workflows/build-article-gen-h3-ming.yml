@@ -1,0 +1,46 @@
+name: Build article-gen:h3ming
+
+on:
+  workflow_dispatch:
+
+permissions:
+  packages: write
+  contents: read
+
+jobs:
+  build:
+    name: article-gen:h3ming
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo apt-get clean
+          df -h /
+
+      - name: Build image
+        run: |
+          docker build \
+            -f build/article-gen-h3-ming/Dockerfile \
+            -t ghcr.io/slaid099/article-gen:h3ming \
+            -t ${{ secrets.DOCKERHUB_USERNAME }}/article-gen:h3ming .
+
+      - name: Show image size
+        run: docker image ls ghcr.io/slaid099/article-gen:h3ming
+
+      - name: Login to GHCR
+        run: docker login ghcr.io -u slaid099 -p ${{ secrets.GHCR_PAT }}
+
+      - name: Push to GHCR
+        run: docker push ghcr.io/slaid099/article-gen:h3ming
+
+      - name: Login to Docker Hub
+        run: docker login docker.io -u ${{ secrets.DOCKERHUB_USERNAME }} -p ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push to Docker Hub
+        run: docker push ${{ secrets.DOCKERHUB_USERNAME }}/article-gen:h3ming
