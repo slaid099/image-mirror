@@ -35,16 +35,37 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def verify_models(models_dir: Path) -> list[str]:
+def sha256_parts(parts: list[Path]) -> str:
+    """Hash the exact byte stream produced by concatenating split parts."""
+    digest = hashlib.sha256()
+    for path in parts:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def model_parts(path: Path) -> list[Path]:
+    """Return a model's split parts in shell concatenation order."""
+    return sorted(path.parent.glob(f"{path.name}.part??"))
+
+
+def verify_models(models_dir: Path, allow_parts: bool = False) -> list[str]:
     """Check every required model's size and digest and return error messages."""
     errors = []
     for relative, (expected_size, expected_sha) in EXPECTED.items():
         path = models_dir / relative
-        if not path.is_file():
+        parts = model_parts(path)
+        if path.is_file():
+            actual_size = path.stat().st_size
+            source = path
+        elif allow_parts and parts:
+            actual_size = sum(part.stat().st_size for part in parts)
+            source = parts
+        else:
             errors.append(f"missing: {relative}")
             print(f"FAIL missing {relative}", flush=True)
             continue
-        actual_size = path.stat().st_size
         if actual_size != expected_size:
             errors.append(
                 f"size: {relative}: {actual_size} != {expected_size}"
@@ -52,7 +73,10 @@ def verify_models(models_dir: Path) -> list[str]:
             print(f"FAIL size {relative}", flush=True)
             continue
         print(f"Hashing {relative} ({actual_size} bytes)...", flush=True)
-        actual_sha = sha256_file(path)
+        actual_sha = (
+            sha256_file(source) if isinstance(source, Path)
+            else sha256_parts(source)
+        )
         if actual_sha != expected_sha:
             errors.append(f"sha256: {relative}: {actual_sha} != {expected_sha}")
             print(f"FAIL sha256 {relative}", flush=True)
@@ -71,8 +95,13 @@ def main() -> int:
             os.environ.get("COMFYUI_MODELS_DIR", "/workspace/ComfyUI/models")
         ),
     )
+    parser.add_argument(
+        "--allow-parts",
+        action="store_true",
+        help="verify split parts as a stream without joining them on disk",
+    )
     args = parser.parse_args()
-    errors = verify_models(args.models_dir)
+    errors = verify_models(args.models_dir, allow_parts=args.allow_parts)
     if errors:
         for error in errors:
             print(error, flush=True)
