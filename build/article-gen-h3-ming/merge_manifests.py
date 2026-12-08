@@ -20,6 +20,30 @@ ACCEPT = ", ".join([
 ])
 
 
+class _RegistryRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep registry credentials away from signed blob-storage redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Follow a redirect without forwarding Authorization cross-origin."""
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        source = urllib.parse.urlsplit(req.full_url)
+        target = urllib.parse.urlsplit(newurl)
+        if (source.scheme, source.hostname, source.port) == (
+            target.scheme, target.hostname, target.port
+        ):
+            return redirected
+        for header_store in (redirected.headers, redirected.unredirected_hdrs):
+            for key in list(header_store):
+                if key.lower() == "authorization":
+                    del header_store[key]
+        return redirected
+
+
+OPENER = urllib.request.build_opener(_RegistryRedirectHandler)
+
+
 def _http(method, url, *, token=None, basic=None, data=None, headers=None,
           expected=(200,)):
     """Perform one registry HTTP request and return status, headers, body."""
@@ -32,7 +56,7 @@ def _http(method, url, *, token=None, basic=None, data=None, headers=None,
         url, data=data, method=method, headers=request_headers
     )
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
+        with OPENER.open(request, timeout=120) as response:
             status = response.status
             response_headers = {k.lower(): v for k, v in response.headers.items()}
             body = response.read()
