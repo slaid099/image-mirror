@@ -40,6 +40,11 @@ python3 /usr/local/bin/verify_h3_weights.py
 rm -f /workspace/ComfyUI/models/diffusion_models/*.part?? \
     /workspace/ComfyUI/models/text_encoders/*.part??
 
+if [ "${1:-}" = "verify" ]; then
+    echo "--- Baked image verification passed ---"
+    exit 0
+fi
+
 cd /workspace/ComfyUI
 echo "--- Starting ComfyUI (offline) ---"
 exec python3 -u main.py --listen 0.0.0.0 --port 8188 2>&1

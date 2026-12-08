@@ -98,9 +98,7 @@ jobs:
         run: |
           set -e
           docker pull -q ghcr.io/slaid099/article-gen:h3-official
-          docker run --rm --entrypoint python3 \
-            ghcr.io/slaid099/article-gen:h3-official \
-            /usr/local/bin/verify_h3_weights.py
+          docker run --rm ghcr.io/slaid099/article-gen:h3-official verify
           docker run --rm -i --entrypoint python3 \
             ghcr.io/slaid099/article-gen:h3-official - <<'PY'
           import json
