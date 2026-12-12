@@ -662,6 +662,67 @@ class MergeCompositionTest(unittest.TestCase):
         merge_mod.verify_target(registry, args)
 
 
+class VerifyPublishedManifestTest(unittest.TestCase):
+    """Recovery verification must be read-only and exact."""
+
+    def published_registry(self):
+        """Return a published fake with 19 runtime and 11 weight layers."""
+        registry = FakeRegistry()
+        args = merge_args()
+        registry.add_image(
+            args.runtime_tag, (512_345_678,) * 18, base_size=5
+        )
+        registry.add_image(args.fl2va_tag, FL2VA_LAYERS)
+        registry.add_image(args.ref2va_tag, FL2VA_LAYERS)
+        registry.add_image(args.te_tag, TE_LAYERS)
+        registry.add_image(args.vae_tag, VAE_LAYERS)
+        for field, tag in (
+            ("runtime", args.runtime_tag),
+            ("fl2va", args.fl2va_tag),
+            ("ref2va", args.ref2va_tag),
+            ("te", args.te_tag),
+            ("vae", args.vae_tag),
+        ):
+            setattr(args, f"{field}_digest", registry.tags[tag])
+        merge_mod.merge_minimax(registry, args)
+        args.expected_target_digest = registry.tags[args.target_tag]
+        return registry, args
+
+    def test_verify_published_accepts_the_exact_final_manifest(self):
+        registry, args = self.published_registry()
+        digest = merge_mod.verify_published(registry, args)
+        self.assertEqual(digest, args.expected_target_digest)
+        self.assertEqual(len(registry.published), 1)
+
+    def test_verify_published_rejects_a_different_digest(self):
+        registry, args = self.published_registry()
+        args.expected_target_digest = sha("moved")
+        with self.assertRaisesRegex(RuntimeError, "expected"):
+            merge_mod.verify_published(registry, args)
+
+    def test_verify_published_rejects_a_non_30_layer_manifest(self):
+        registry, args = fake_registry()
+        merge_mod.merge_minimax(registry, args)
+        with self.assertRaisesRegex(RuntimeError, "expected 30"):
+            merge_mod.verify_published(registry, args)
+
+    def test_resolve_digests_pins_missing_groups_from_tags(self):
+        registry, args = fake_registry()
+        for field in ("runtime", "fl2va", "ref2va", "te", "vae"):
+            setattr(args, f"{field}_digest", None)
+        merge_mod.resolve_digests(registry, args)
+        for field, tag in (
+            ("runtime", args.runtime_tag),
+            ("fl2va", args.fl2va_tag),
+            ("ref2va", args.ref2va_tag),
+            ("te", args.te_tag),
+            ("vae", args.vae_tag),
+        ):
+            self.assertEqual(
+                getattr(args, f"{field}_digest"), registry.tags[tag]
+            )
+
+
 def version(version_id, name, tags):
     """Build a package version payload."""
     return {
@@ -992,7 +1053,8 @@ class BuildAssetTest(unittest.TestCase):
     def test_merge_helper_defaults_to_the_video_repository(self):
         text = self.read("merge_minimax_h3.py")
         self.assertIn('default="slaid099/video-gen-2"', text)
-        self.assertIn('"--runtime-digest", required=True', text)
+        self.assertIn('"--runtime-digest", default=None', text)
+        self.assertIn("only --verify-published resolves them from tags", text)
         self.assertIn("refusing to publish the latest tag", text)
 
     def test_merge_helper_does_not_gate_on_raw_weight_bytes(self):
@@ -1110,6 +1172,60 @@ class BuildAssetTest(unittest.TestCase):
         self.assertIn("video-gen-2:latest must stay absent", text)
         self.assertIn("GPU end-to-end generation, VRAM, audio/video decode "
                       "and quality were not tested.", text)
+
+    def test_workflow_adds_the_verify_published_recovery_path(self):
+        text, sections = self.workflow_sections()
+        inputs = text[:text.index("permissions:")]
+        self.assertIn("verify_published:", inputs)
+        self.assertIn("expected_final_digest:", inputs)
+        self.assertIn("mutually exclusive", sections["validate-inputs"])
+        self.assertIn("needs: validate-inputs", sections["test"])
+        self.assertIn("!inputs.verify_published", sections["build"])
+        self.assertIn("inputs.verify_published", sections["verify-published"])
+        self.assertIn(
+            "if: ${{ inputs.cleanup_only }}", sections["cleanup-only"]
+        )
+
+        steps = self.steps_of(sections["verify-published"])
+        manifest = steps["Verify published manifest"]
+        self.assertIn("--verify-published", manifest)
+        self.assertIn("--expected-target-digest", manifest)
+        self.assertIn("GHCR_PAT", manifest)
+        stream = steps["Stream and verify weight layers"]
+        self.assertIn(
+            "build/video-gen-2-minimax-h3/verify_published.py", stream
+        )
+        self.assertIn("--weights-dir", stream)
+        self.assertIn("GHCR_PAT", stream)
+        pull = steps["Pull only the runtime image"]
+        self.assertIn("docker pull", pull)
+        self.assertIn("runtime_digest", pull)
+        self.assertIn("@${runtime_digest}", pull)
+        self.assertIn("minimax-h3-published.json", pull)
+        self.assertNotIn("docker pull \"$IMAGE\"", sections["verify-published"])
+        self.assertNotIn("buildx build", sections["verify-published"])
+        self.assertNotIn(
+            "cleanup_package_versions.py", sections["verify-published"]
+        )
+        for name in (
+            "Verify streamed weights",
+            "Repeat offline verification",
+            "Static composition check",
+            "Offline ComfyUI quick test",
+            "Offline node registration check",
+        ):
+            self.assertIn(":/workspace/ComfyUI/models", steps[name])
+            for needle in ("--gpus", "VAEDecodeAudio("):
+                self.assertNotIn(needle, steps[name])
+        self.assertIn(
+            "Read-only verification: no build, push, merge or package deletion.",
+            sections["verify-published"],
+        )
+        self.assertIn(
+            "GPU end-to-end generation, VRAM, audio/video decode "
+            "and quality were not tested.",
+            sections["verify-published"],
+        )
 
 
 if __name__ == "__main__":
