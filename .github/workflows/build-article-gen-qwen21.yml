@@ -94,6 +94,7 @@ jobs:
           import importlib.metadata
           import json
           import os
+          import subprocess
           from pathlib import Path
 
           models = Path("/workspace/ComfyUI/models")
@@ -126,6 +127,35 @@ jobs:
               "UV_SYSTEM_PYTHON",
           ):
               assert os.environ.get(key) == "1", f"{key}={os.environ.get(key)}"
+
+          sshd_config = Path("/etc/ssh/sshd_config").read_text().lower()
+          for line in (
+              "permitrootlogin prohibit-password",
+              "passwordauthentication no",
+              "pubkeyauthentication yes",
+              "kbdinteractiveauthentication no",
+          ):
+              assert line in sshd_config, line
+
+          effective_sshd = subprocess.run(
+              ["/usr/sbin/sshd", "-T"],
+              check=True,
+              capture_output=True,
+              text=True,
+          ).stdout.lower()
+          sshd_settings = {}
+          for entry in effective_sshd.splitlines():
+              if entry.strip():
+                  name, _, value = entry.partition(" ")
+                  sshd_settings[name] = value
+          assert sshd_settings.get("passwordauthentication") == "no", sshd_settings
+          assert sshd_settings.get("permitrootlogin") == "prohibit-password", sshd_settings
+          assert sshd_settings.get("pubkeyauthentication") == "yes", sshd_settings
+          assert sshd_settings.get("kbdinteractiveauthentication") == "no", sshd_settings
+
+          authorized_keys = Path("/root/.ssh/authorized_keys")
+          assert authorized_keys.is_file(), authorized_keys
+          assert oct(authorized_keys.stat().st_mode & 0o777) == "0o600", authorized_keys
 
           import comfy_aimdo  # noqa: F401
           import comfy_kitchen  # noqa: F401
