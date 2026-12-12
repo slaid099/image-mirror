@@ -149,7 +149,10 @@ jobs:
                   name, _, value = entry.partition(" ")
                   sshd_settings[name] = value
           assert sshd_settings.get("passwordauthentication") == "no", sshd_settings
-          assert sshd_settings.get("permitrootlogin") == "prohibit-password", sshd_settings
+          assert sshd_settings.get("permitrootlogin") in {
+              "prohibit-password",
+              "without-password",
+          }, sshd_settings
           assert sshd_settings.get("pubkeyauthentication") == "yes", sshd_settings
           assert sshd_settings.get("kbdinteractiveauthentication") == "no", sshd_settings
 
