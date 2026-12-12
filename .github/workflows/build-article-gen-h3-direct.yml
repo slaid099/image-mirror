@@ -2,6 +2,11 @@ name: Build article-gen:h3-direct-int8-v1
 
 on:
   workflow_dispatch:
+    inputs:
+      cleanup_only:
+        description: Delete only the temporary h3-direct-int8-v1-runtime package version
+        type: boolean
+        default: false
 
 permissions:
   packages: write
@@ -14,6 +19,7 @@ concurrency:
 jobs:
   build:
     name: article-gen:h3-direct-int8-v1
+    if: ${{ !inputs.cleanup_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
@@ -454,35 +460,162 @@ jobs:
 
       - name: Delete temporary runtime package version
         env:
-          GH_TOKEN: ${{ secrets.GHCR_PAT }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="h3-direct-int8-v1-runtime"
-          versions="$(gh api --paginate \
-            "/user/packages/container/article-gen/versions?per_page=100" \
-            --jq ".[] | select((.metadata.container.tags // []) | index(\"$tag\")) | .id")"
-          ids=()
-          while IFS= read -r id; do
-            [ -n "$id" ] && ids+=("$id")
-          done <<<"$versions"
-          if [ "${#ids[@]}" -ne 1 ]; then
-            echo "::error::expected exactly one $tag package version, found ${#ids[@]}"
+
+          package_version_path="/users/slaid099/packages/container/article-gen/versions"
+          package_settings_url="https://github.com/users/slaid099/packages/container/article-gen/settings"
+          final_tag="h3-direct-int8-v1"
+          runtime_tag="h3-direct-int8-v1-runtime"
+
+          versions_file="$(mktemp)"
+          page_file="$(mktemp)"
+          error_file="$(mktemp)"
+          trap 'rm -f "$versions_file" "$page_file" "$error_file"' EXIT
+
+          load_package_versions() {
+            local page=1
+            local page_count
+            : >"$versions_file"
+            while :; do
+              if ! gh api "${package_version_path}?per_page=100&page=${page}" \
+                >"$page_file" 2>"$error_file"; then
+                if grep -q 'HTTP 403' "$error_file"; then
+                  echo "::error::github.token cannot list article-gen package versions (HTTP 403). Repository slaid099/image-mirror needs Admin under the package's Manage Actions access: ${package_settings_url}. No package version was deleted."
+                elif grep -q 'HTTP 404' "$error_file"; then
+                  echo "::error::github.token cannot see article-gen package versions (HTTP 404). Verify the package and its Manage Actions access: ${package_settings_url}. No package version was deleted."
+                else
+                  echo "::error::failed to list article-gen package versions (page ${page})"
+                  cat "$error_file"
+                fi
+                return 1
+              fi
+              if ! page_count="$(jq 'length' "$page_file")" ||
+                ! [[ "$page_count" =~ ^[0-9]+$ ]]; then
+                echo "::error::unexpected package version response (page ${page})"
+                return 1
+              fi
+              if ! jq -c '.[]' "$page_file" >>"$versions_file"; then
+                echo "::error::could not read package versions (page ${page})"
+                return 1
+              fi
+              if [ "$page_count" -lt 100 ]; then
+                break
+              fi
+              page=$((page + 1))
+            done
+            jq -s '.' "$versions_file" >"${versions_file}.combined"
+            mv "${versions_file}.combined" "$versions_file"
+          }
+
+          versions_with_tag() {
+            local tag="$1"
+            jq -r --arg tag "$tag" \
+              '.[] | select(any((.metadata.container.tags // [])[]; . == $tag)) | .id' \
+              "$versions_file"
+          }
+
+          versions_with_exact_tags() {
+            local tag="$1"
+            jq -r --arg tag "$tag" \
+              '.[] | select(((.metadata.container.tags // []) | sort) == [$tag]) | .id' \
+              "$versions_file"
+          }
+
+          count_versions_with_tag() {
+            local count
+            count="$(versions_with_tag "$1" | wc -l)"
+            printf '%s\n' "$((count))"
+          }
+
+          version_tags_by_id() {
+            local id="$1"
+            jq -r --arg id "$id" \
+              '.[] | select((.id | tostring) == $id) | ((.metadata.container.tags // []) | sort | join(","))' \
+              "$versions_file"
+          }
+
+          delete_exact_tag_version() {
+            local tag="$1"
+            local ids_text id exact_id tags
+            local ids=()
+            if ! ids_text="$(versions_with_tag "$tag")"; then
+              echo "::error::could not read package versions for tag ${tag}"
+              return 1
+            fi
+            while IFS= read -r id; do
+              if [ -n "$id" ]; then
+                ids+=("$id")
+              fi
+            done <<<"$ids_text"
+            if [ "${#ids[@]}" -eq 0 ]; then
+              echo "No package version carries tag ${tag}"
+              return 0
+            fi
+            if [ "${#ids[@]}" -ne 1 ]; then
+              echo "::error::refusing to delete: ${#ids[@]} package versions carry tag ${tag}"
+              return 1
+            fi
+            id="${ids[0]}"
+            if ! exact_id="$(versions_with_exact_tags "$tag")"; then
+              echo "::error::could not re-check the tag list of package version ${id}"
+              return 1
+            fi
+            if [ "$exact_id" != "$id" ]; then
+              tags="$(version_tags_by_id "$id")"
+              echo "::error::refusing to delete package version ${id}: complete tag list is [${tags}], expected exactly [${tag}]"
+              return 1
+            fi
+            if ! gh api -X DELETE "${package_version_path}/${id}" 2>"$error_file"; then
+              if grep -q 'HTTP 403' "$error_file"; then
+                echo "::error::github.token cannot delete article-gen package version ${id} (HTTP 403). Repository slaid099/image-mirror needs Admin under the package's Manage Actions access: ${package_settings_url}. No package version was deleted."
+              else
+                echo "::error::failed to delete article-gen package version ${id}"
+                cat "$error_file"
+              fi
+              return 1
+            fi
+            echo "Deleted package version ${id} carrying only tag ${tag}"
+          }
+
+          load_package_versions
+
+          runtime_count="$(count_versions_with_tag "$runtime_tag")"
+          final_count="$(count_versions_with_tag "$final_tag")"
+          if [ "$runtime_count" -ne 1 ]; then
+            echo "::error::expected exactly one package version carrying ${runtime_tag}, found ${runtime_count}"
             exit 1
           fi
-          version_tags="$(gh api \
-            "/user/packages/container/article-gen/versions/${ids[0]}" \
-            --jq '.metadata.container.tags | join(",")')"
-          if [ "$version_tags" != "$tag" ]; then
-            echo "::error::refusing to delete a shared package version: $version_tags"
+          if [ "$final_count" -ne 1 ]; then
+            echo "::error::expected exactly one package version carrying ${final_tag}, found ${final_count}"
             exit 1
           fi
-          gh api -X DELETE \
-            "/user/packages/container/article-gen/versions/${ids[0]}"
+          runtime_id="$(versions_with_tag "$runtime_tag")"
+          final_id="$(versions_with_tag "$final_tag")"
+          if [ "$runtime_id" = "$final_id" ]; then
+            echo "::error::the temporary runtime version id equals the final version id; refusing to delete"
+            exit 1
+          fi
+
+          delete_exact_tag_version "$runtime_tag"
+
+          load_package_versions
+          runtime_count="$(count_versions_with_tag "$runtime_tag")"
+          final_count="$(count_versions_with_tag "$final_tag")"
+          if [ "$runtime_count" -ne 0 ]; then
+            echo "::error::${runtime_tag} still present after deletion"
+            exit 1
+          fi
+          if [ "$final_count" -ne 1 ]; then
+            echo "::error::${final_tag} is missing after deletion"
+            exit 1
+          fi
           if docker buildx imagetools inspect "$RUNTIME_IMAGE" >/dev/null 2>&1; then
             echo "::error::$RUNTIME_IMAGE still resolves after deletion"
             exit 1
           fi
-          echo "Deleted temporary runtime package version ${ids[0]}"
+          echo "Temporary runtime tag removed and ${final_tag} is intact"
 
       - name: Confirm final state and unrelated tags
         run: |
@@ -513,36 +646,131 @@ jobs:
         if: failure()
         continue-on-error: true
         env:
-          GH_TOKEN: ${{ secrets.GHCR_PAT }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
+
+          package_version_path="/users/slaid099/packages/container/article-gen/versions"
+          package_settings_url="https://github.com/users/slaid099/packages/container/article-gen/settings"
+          final_tag="h3-direct-int8-v1"
+          runtime_tag="h3-direct-int8-v1-runtime"
+
+          versions_file="$(mktemp)"
+          page_file="$(mktemp)"
+          error_file="$(mktemp)"
+          trap 'rm -f "$versions_file" "$page_file" "$error_file"' EXIT
+
+          load_package_versions() {
+            local page=1
+            local page_count
+            : >"$versions_file"
+            while :; do
+              if ! gh api "${package_version_path}?per_page=100&page=${page}" \
+                >"$page_file" 2>"$error_file"; then
+                if grep -q 'HTTP 403' "$error_file"; then
+                  echo "::error::github.token cannot list article-gen package versions (HTTP 403). Repository slaid099/image-mirror needs Admin under the package's Manage Actions access: ${package_settings_url}. No package version was deleted."
+                elif grep -q 'HTTP 404' "$error_file"; then
+                  echo "::error::github.token cannot see article-gen package versions (HTTP 404). Verify the package and its Manage Actions access: ${package_settings_url}. No package version was deleted."
+                else
+                  echo "::error::failed to list article-gen package versions (page ${page})"
+                  cat "$error_file"
+                fi
+                return 1
+              fi
+              if ! page_count="$(jq 'length' "$page_file")" ||
+                ! [[ "$page_count" =~ ^[0-9]+$ ]]; then
+                echo "::error::unexpected package version response (page ${page})"
+                return 1
+              fi
+              if ! jq -c '.[]' "$page_file" >>"$versions_file"; then
+                echo "::error::could not read package versions (page ${page})"
+                return 1
+              fi
+              if [ "$page_count" -lt 100 ]; then
+                break
+              fi
+              page=$((page + 1))
+            done
+            jq -s '.' "$versions_file" >"${versions_file}.combined"
+            mv "${versions_file}.combined" "$versions_file"
+          }
+
+          versions_with_tag() {
+            local tag="$1"
+            jq -r --arg tag "$tag" \
+              '.[] | select(any((.metadata.container.tags // [])[]; . == $tag)) | .id' \
+              "$versions_file"
+          }
+
+          versions_with_exact_tags() {
+            local tag="$1"
+            jq -r --arg tag "$tag" \
+              '.[] | select(((.metadata.container.tags // []) | sort) == [$tag]) | .id' \
+              "$versions_file"
+          }
+
+          version_tags_by_id() {
+            local id="$1"
+            jq -r --arg id "$id" \
+              '.[] | select((.id | tostring) == $id) | ((.metadata.container.tags // []) | sort | join(","))' \
+              "$versions_file"
+          }
+
+          delete_exact_tag_version() {
+            local tag="$1"
+            local ids_text id exact_id tags
+            local ids=()
+            if ! ids_text="$(versions_with_tag "$tag")"; then
+              echo "::error::could not read package versions for tag ${tag}"
+              return 1
+            fi
+            while IFS= read -r id; do
+              if [ -n "$id" ]; then
+                ids+=("$id")
+              fi
+            done <<<"$ids_text"
+            if [ "${#ids[@]}" -eq 0 ]; then
+              echo "No package version carries tag ${tag}"
+              return 0
+            fi
+            if [ "${#ids[@]}" -ne 1 ]; then
+              echo "::error::refusing to delete: ${#ids[@]} package versions carry tag ${tag}"
+              return 1
+            fi
+            id="${ids[0]}"
+            if ! exact_id="$(versions_with_exact_tags "$tag")"; then
+              echo "::error::could not re-check the tag list of package version ${id}"
+              return 1
+            fi
+            if [ "$exact_id" != "$id" ]; then
+              tags="$(version_tags_by_id "$id")"
+              echo "::error::refusing to delete package version ${id}: complete tag list is [${tags}], expected exactly [${tag}]"
+              return 1
+            fi
+            if ! gh api -X DELETE "${package_version_path}/${id}" 2>"$error_file"; then
+              if grep -q 'HTTP 403' "$error_file"; then
+                echo "::error::github.token cannot delete article-gen package version ${id} (HTTP 403). Repository slaid099/image-mirror needs Admin under the package's Manage Actions access: ${package_settings_url}. No package version was deleted."
+              else
+                echo "::error::failed to delete article-gen package version ${id}"
+                cat "$error_file"
+              fi
+              return 1
+            fi
+            echo "Deleted package version ${id} carrying only tag ${tag}"
+          }
+
           published="${FINAL_PUBLISHED:-0}"
           verified="${FINAL_VERIFIED:-0}"
-          tags=("h3-direct-int8-v1-runtime")
-          if [ "$published" = "1" ] && [ "$verified" != "1" ]; then
-            tags+=("h3-direct-int8-v1")
+          echo "Failure cleanup removes only ${runtime_tag}; ${final_tag} is never deleted (published=${published}, verified=${verified})"
+
+          if ! load_package_versions; then
+            echo "::error::no cleanup performed because package versions could not be listed"
+            exit 1
           fi
-          for tag in "${tags[@]}"; do
-            versions="$(gh api --paginate \
-              "/user/packages/container/article-gen/versions?per_page=100" \
-              --jq ".[] | select((.metadata.container.tags // []) | index(\"$tag\")) | .id")"
-            ids=()
-            while IFS= read -r id; do
-              [ -n "$id" ] && ids+=("$id")
-            done <<<"$versions"
-            for id in "${ids[@]}"; do
-              version_tags="$(gh api \
-                "/user/packages/container/article-gen/versions/${id}" \
-                --jq '.metadata.container.tags | join(",")')"
-              if [ "$version_tags" != "$tag" ]; then
-                echo "skip shared version ${id}: ${version_tags}"
-                continue
-              fi
-              gh api -X DELETE \
-                "/user/packages/container/article-gen/versions/${id}" \
-                && echo "deleted ${tag} version ${id}"
-            done
-          done
+          if ! delete_exact_tag_version "$runtime_tag"; then
+            echo "::error::failed to remove tag ${runtime_tag}; the package may still contain it"
+            exit 1
+          fi
 
       - name: Report validation scope
         if: always()
@@ -552,4 +780,187 @@ jobs:
             echo ""
             echo "CPU and offline validation only."
             echo "Generations, GPU runs, VRAM, speed and quality were not tested."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  cleanup-only:
+    name: Delete temporary runtime version
+    if: ${{ inputs.cleanup_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - name: Delete temporary runtime package version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          package_version_path="/users/slaid099/packages/container/article-gen/versions"
+          package_settings_url="https://github.com/users/slaid099/packages/container/article-gen/settings"
+          final_tag="h3-direct-int8-v1"
+          runtime_tag="h3-direct-int8-v1-runtime"
+
+          versions_file="$(mktemp)"
+          page_file="$(mktemp)"
+          error_file="$(mktemp)"
+          trap 'rm -f "$versions_file" "$page_file" "$error_file"' EXIT
+
+          load_package_versions() {
+            local page=1
+            local page_count
+            : >"$versions_file"
+            while :; do
+              if ! gh api "${package_version_path}?per_page=100&page=${page}" \
+                >"$page_file" 2>"$error_file"; then
+                if grep -q 'HTTP 403' "$error_file"; then
+                  echo "::error::github.token cannot list article-gen package versions (HTTP 403). Repository slaid099/image-mirror needs Admin under the package's Manage Actions access: ${package_settings_url}. No package version was deleted."
+                elif grep -q 'HTTP 404' "$error_file"; then
+                  echo "::error::github.token cannot see article-gen package versions (HTTP 404). Verify the package and its Manage Actions access: ${package_settings_url}. No package version was deleted."
+                else
+                  echo "::error::failed to list article-gen package versions (page ${page})"
+                  cat "$error_file"
+                fi
+                return 1
+              fi
+              if ! page_count="$(jq 'length' "$page_file")" ||
+                ! [[ "$page_count" =~ ^[0-9]+$ ]]; then
+                echo "::error::unexpected package version response (page ${page})"
+                return 1
+              fi
+              if ! jq -c '.[]' "$page_file" >>"$versions_file"; then
+                echo "::error::could not read package versions (page ${page})"
+                return 1
+              fi
+              if [ "$page_count" -lt 100 ]; then
+                break
+              fi
+              page=$((page + 1))
+            done
+            jq -s '.' "$versions_file" >"${versions_file}.combined"
+            mv "${versions_file}.combined" "$versions_file"
+          }
+
+          versions_with_tag() {
+            local tag="$1"
+            jq -r --arg tag "$tag" \
+              '.[] | select(any((.metadata.container.tags // [])[]; . == $tag)) | .id' \
+              "$versions_file"
+          }
+
+          versions_with_exact_tags() {
+            local tag="$1"
+            jq -r --arg tag "$tag" \
+              '.[] | select(((.metadata.container.tags // []) | sort) == [$tag]) | .id' \
+              "$versions_file"
+          }
+
+          count_versions_with_tag() {
+            local count
+            count="$(versions_with_tag "$1" | wc -l)"
+            printf '%s\n' "$((count))"
+          }
+
+          version_tags_by_id() {
+            local id="$1"
+            jq -r --arg id "$id" \
+              '.[] | select((.id | tostring) == $id) | ((.metadata.container.tags // []) | sort | join(","))' \
+              "$versions_file"
+          }
+
+          delete_exact_tag_version() {
+            local tag="$1"
+            local ids_text id exact_id tags
+            local ids=()
+            if ! ids_text="$(versions_with_tag "$tag")"; then
+              echo "::error::could not read package versions for tag ${tag}"
+              return 1
+            fi
+            while IFS= read -r id; do
+              if [ -n "$id" ]; then
+                ids+=("$id")
+              fi
+            done <<<"$ids_text"
+            if [ "${#ids[@]}" -eq 0 ]; then
+              echo "No package version carries tag ${tag}"
+              return 0
+            fi
+            if [ "${#ids[@]}" -ne 1 ]; then
+              echo "::error::refusing to delete: ${#ids[@]} package versions carry tag ${tag}"
+              return 1
+            fi
+            id="${ids[0]}"
+            if ! exact_id="$(versions_with_exact_tags "$tag")"; then
+              echo "::error::could not re-check the tag list of package version ${id}"
+              return 1
+            fi
+            if [ "$exact_id" != "$id" ]; then
+              tags="$(version_tags_by_id "$id")"
+              echo "::error::refusing to delete package version ${id}: complete tag list is [${tags}], expected exactly [${tag}]"
+              return 1
+            fi
+            if ! gh api -X DELETE "${package_version_path}/${id}" 2>"$error_file"; then
+              if grep -q 'HTTP 403' "$error_file"; then
+                echo "::error::github.token cannot delete article-gen package version ${id} (HTTP 403). Repository slaid099/image-mirror needs Admin under the package's Manage Actions access: ${package_settings_url}. No package version was deleted."
+              else
+                echo "::error::failed to delete article-gen package version ${id}"
+                cat "$error_file"
+              fi
+              return 1
+            fi
+            echo "Deleted package version ${id} carrying only tag ${tag}"
+          }
+
+          load_package_versions
+
+          final_count="$(count_versions_with_tag "$final_tag")"
+          if [ "$final_count" -ne 1 ]; then
+            echo "::error::expected exactly one package version carrying ${final_tag}, found ${final_count}. Refusing cleanup because the final image tag is not uniquely resolvable."
+            exit 1
+          fi
+          if [ "$(count_versions_with_tag latest)" -ne 0 ]; then
+            echo "::error::article-gen:latest must stay absent; refusing cleanup"
+            exit 1
+          fi
+
+          runtime_count="$(count_versions_with_tag "$runtime_tag")"
+          if [ "$runtime_count" -eq 0 ]; then
+            echo "No package version carries ${runtime_tag}; cleanup already complete"
+          else
+            if [ "$runtime_count" -ne 1 ]; then
+              echo "::error::refusing to delete: ${runtime_count} package versions carry ${runtime_tag}"
+              exit 1
+            fi
+            runtime_id="$(versions_with_tag "$runtime_tag")"
+            final_id="$(versions_with_tag "$final_tag")"
+            if [ "$runtime_id" = "$final_id" ]; then
+              echo "::error::the temporary runtime version id equals the final version id; refusing to delete"
+              exit 1
+            fi
+            delete_exact_tag_version "$runtime_tag"
+          fi
+
+          load_package_versions
+          runtime_count="$(count_versions_with_tag "$runtime_tag")"
+          final_count="$(count_versions_with_tag "$final_tag")"
+          if [ "$runtime_count" -ne 0 ]; then
+            echo "::error::${runtime_tag} still present after cleanup"
+            exit 1
+          fi
+          if [ "$final_count" -ne 1 ]; then
+            echo "::error::${final_tag} is missing after cleanup"
+            exit 1
+          fi
+          if [ "$(count_versions_with_tag latest)" -ne 0 ]; then
+            echo "::error::article-gen:latest must stay absent"
+            exit 1
+          fi
+
+          {
+            echo "## article-gen temporary runtime cleanup"
+            echo ""
+            echo "- Cleanup-only dispatch: no build, push, registry login or tag creation."
+            echo "- Temporary tag \`${runtime_tag}\`: absent."
+            echo "- Final tag \`${final_tag}\`: present."
+            echo "- \`latest\`: absent."
           } >>"$GITHUB_STEP_SUMMARY"
