@@ -311,7 +311,9 @@ jobs:
           set -euo pipefail
           docker rm -f qwen21 >/dev/null 2>&1 || true
           trap 'docker rm -f qwen21 >/dev/null 2>&1 || true' EXIT
-          docker run -d --network none --name qwen21 "$IMAGE"
+          docker run -d --network none --name qwen21 --workdir /workspace/ComfyUI \
+            --entrypoint python3 "$IMAGE" \
+            -u main.py --cpu --listen 0.0.0.0 --port 8188
           ready=false
           for attempt in $(seq 1 90); do
             code="$(docker exec qwen21 curl -s -o /dev/null -w '%{http_code}' \
