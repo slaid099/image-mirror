@@ -149,7 +149,11 @@ def combined(registry, args):
     layers, config = merge._combined_config(runtime, runtime_config, groups)
     for index, layer in enumerate(layers):
         check_layer_descriptor(layer, f"final[{index}]")
-    if len(layers) != len(config["rootfs"]["diff_ids"]):
+    diff_ids = config["rootfs"]["diff_ids"]
+    for index, diff_id in enumerate(diff_ids):
+        if not isinstance(diff_id, str) or not DIGEST_PATTERN.fullmatch(diff_id):
+            raise RuntimeError(f"final[{index}]: invalid diff_id {diff_id!r}")
+    if len(layers) != len(diff_ids):
         raise RuntimeError(
             "final config diff_ids do not match the layer descriptors"
         )
