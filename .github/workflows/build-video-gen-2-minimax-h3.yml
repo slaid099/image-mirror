@@ -9,7 +9,6 @@ on:
         default: false
 
 permissions:
-  packages: write
   contents: read
 
 concurrency:
@@ -17,13 +16,32 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    name: Helper tests
+    if: ${{ !inputs.cleanup_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Run helper tests
+        run: python3 -m unittest discover -s build/video-gen-2-minimax-h3/tests
+
   build:
     name: video-gen-2:minimax-h3-v1
+    needs: test
     if: ${{ !inputs.cleanup_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    permissions:
+      contents: read
+      packages: write
     env:
-      GHCR_PAT: ${{ secrets.GHCR_PAT }}
       IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-v1
       RUNTIME_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-runtime
       FL2VA_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-fl2va
@@ -33,10 +51,9 @@ jobs:
       LTX_IMAGE: ghcr.io/slaid099/video-gen-2:ltx-2.5
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Run helper tests
-        run: python3 -m unittest discover -s build/video-gen-2-minimax-h3/tests
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Free disk space
         run: |
@@ -52,10 +69,15 @@ jobs:
           df -h /
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
 
       - name: Login to GHCR
-        run: docker login ghcr.io -u slaid099 -p "$GHCR_PAT"
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+        run: |
+          set -euo pipefail
+          test -n "$GHCR_PAT"
+          printf '%s' "$GHCR_PAT" | docker login ghcr.io -u slaid099 --password-stdin
 
       - name: Refuse to overwrite tags and keep latest absent
         run: |
@@ -168,6 +190,8 @@ jobs:
           done
 
       - name: Check merge inputs before publishing
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
         run: |
           python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
             --repository slaid099/video-gen-2 \
@@ -185,6 +209,8 @@ jobs:
             --check-only
 
       - name: Merge final manifest
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
         run: |
           set -euo pipefail
           if docker buildx imagetools inspect "$IMAGE" >/dev/null 2>&1; then
@@ -207,6 +233,8 @@ jobs:
           docker buildx imagetools inspect "$IMAGE"
 
       - name: Verify published manifest
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
         run: |
           python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
             --repository slaid099/video-gen-2 \
@@ -381,11 +409,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      packages: write
       contents: read
+      packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Snapshot unrelated tag digest
         run: |

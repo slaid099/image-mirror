@@ -13,8 +13,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-server git curl libgl1 libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. uv (repository convention).
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+# 2. uv (repository convention), pinned to the release and its immutable
+# multi-platform index digest (resolved from the read-only GHCR manifest).
+COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 /uv /uvx /usr/local/bin/
 
 # 3. SSH is key-only. No password and no key are baked into the image: the
 # public key arrives at runtime through SSH_PUBLIC_KEY.

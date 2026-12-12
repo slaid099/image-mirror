@@ -27,18 +27,23 @@ merge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(merge)
 
 DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
-TOTAL_WEIGHT_BYTES = 72_498_421_376
 
-GroupSpec = namedtuple("GroupSpec", "key tag layers bytes")
+GroupSpec = namedtuple("GroupSpec", "key tag layers")
 
 
 def group_specs():
-    """Return the four weight groups in final layer order."""
+    """Return the four weight groups in final layer order.
+
+    ``layers`` is the number of OCI layer descriptors per group. The merge
+    cannot compare raw model bytes: a layer descriptor's ``size`` is the
+    compressed registry blob size. Raw sizes and SHA-256 hashes are checked
+    after extraction by ``verify_weights.py`` and ``verify_image.py``.
+    """
     return (
-        GroupSpec("fl2va", "minimax-h3-fl2va", 3, 20_970_379_616),
-        GroupSpec("ref2va", "minimax-h3-ref2va", 3, 20_970_379_616),
-        GroupSpec("te", "minimax-h3-te", 4, 27_141_342_152),
-        GroupSpec("vae", "minimax-h3-vae", 1, 3_416_319_992),
+        GroupSpec("fl2va", "minimax-h3-fl2va", 3),
+        GroupSpec("ref2va", "minimax-h3-ref2va", 3),
+        GroupSpec("te", "minimax-h3-te", 4),
+        GroupSpec("vae", "minimax-h3-vae", 1),
     )
 
 
@@ -83,17 +88,46 @@ def pinned_image(registry, tag, digest, label):
     return registry.manifest(digest)
 
 
+def check_layer_descriptor(layer, label):
+    """Validate one compressed OCI layer descriptor without reading its blob."""
+    if not isinstance(layer, dict):
+        raise RuntimeError(f"{label}: layer descriptor is not an object")
+    digest = layer.get("digest")
+    if not isinstance(digest, str) or not DIGEST_PATTERN.fullmatch(digest):
+        raise RuntimeError(f"{label}: invalid layer digest {digest!r}")
+    size = layer.get("size")
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        raise RuntimeError(
+            f"{label}: invalid compressed layer size {size!r}"
+        )
+    media_type = layer.get("mediaType")
+    if not isinstance(media_type, str) or not media_type:
+        raise RuntimeError(f"{label}: invalid layer mediaType {media_type!r}")
+
+
 def weight_group(registry, spec, tag, digest):
-    """Resolve one weight group and check its layer count and byte total."""
+    """Resolve one weight group and check its layer/diff_id descriptors.
+
+    Only descriptor shape and count are checked here. The descriptor ``size``
+    is the compressed registry blob size, so raw model bytes are deliberately
+    left to the offline verifiers.
+    """
     image = pinned_image(registry, tag, digest, spec.key)
     config = registry.config(image)
     group = merge._weight_group(image, config, spec.layers, spec.key)
-    actual = sum(layer["size"] for layer in group[0])
-    if actual != spec.bytes:
+    layers, diff_ids = group[0], group[1]
+    if len(layers) != spec.layers or len(diff_ids) != spec.layers:
         raise RuntimeError(
-            f"{spec.key} weight layers are {actual} bytes, "
-            f"expected {spec.bytes}"
+            f"{spec.key}: selected {len(layers)} layers and "
+            f"{len(diff_ids)} diff_ids, expected {spec.layers} of each"
         )
+    for index, layer in enumerate(layers):
+        check_layer_descriptor(layer, f"{spec.key}[{index}]")
+    for index, diff_id in enumerate(diff_ids):
+        if not isinstance(diff_id, str) or not DIGEST_PATTERN.fullmatch(diff_id):
+            raise RuntimeError(
+                f"{spec.key}[{index}]: invalid diff_id {diff_id!r}"
+            )
     return group
 
 
@@ -104,6 +138,8 @@ def combined(registry, args):
         registry, args.runtime_tag, runtime_digest, "runtime"
     )
     runtime_config = registry.config(runtime)
+    for index, layer in enumerate(runtime.get("layers", [])):
+        check_layer_descriptor(layer, f"runtime[{index}]")
     groups = []
     for group in group_specs():
         groups.append(weight_group(
@@ -111,13 +147,15 @@ def combined(registry, args):
             getattr(args, f"{group.key}_digest"),
         ))
     layers, config = merge._combined_config(runtime, runtime_config, groups)
-    weight_bytes = sum(
-        layer["size"] for group in groups for layer in group[0]
-    )
-    if weight_bytes != TOTAL_WEIGHT_BYTES:
+    for index, layer in enumerate(layers):
+        check_layer_descriptor(layer, f"final[{index}]")
+    if len(layers) != len(config["rootfs"]["diff_ids"]):
         raise RuntimeError(
-            f"weight layers are {weight_bytes} bytes, "
-            f"expected {TOTAL_WEIGHT_BYTES}"
+            "final config diff_ids do not match the layer descriptors"
+        )
+    if len(layers) != len(merge._non_empty_history(config)):
+        raise RuntimeError(
+            "final config history does not match the layer descriptors"
         )
     return {
         "runtime": runtime,
@@ -126,7 +164,6 @@ def combined(registry, args):
         "layers": layers,
         "config": config,
         "runtime_digest": runtime_digest,
-        "weight_bytes": weight_bytes,
     }
 
 
@@ -143,7 +180,6 @@ def summary(registry, args, document):
         },
         "layers": len(document["layers"]),
         "weight_layers": sum(len(group[0]) for group in document["groups"]),
-        "weight_bytes": document["weight_bytes"],
     }
 
 

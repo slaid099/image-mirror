@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -426,13 +427,20 @@ class FakeRegistry:
         for index, size in enumerate([base_size, *layer_sizes]):
             digest = sha(f"{tag}-layer-{index}-{size}")
             layers.append({
-                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "mediaType": (
+                    "application/vnd.oci.image.layer.v1.tar+gzip"
+                ),
                 "digest": digest,
                 "size": size,
             })
             self.blobs.add(digest)
         config_document = {
-            "rootfs": {"diff_ids": [layer["digest"] for layer in layers]},
+            "rootfs": {
+                "diff_ids": [
+                    sha(f"{tag}-diff-{index}")
+                    for index in range(len(layers))
+                ],
+            },
             "history": [{"created_by": tag} for _ in layers],
         }
         config_bytes = json.dumps(config_document, sort_keys=True).encode()
@@ -497,9 +505,12 @@ class FakeRegistry:
         self.tags[tag] = digest
 
 
-FL2VA_PARTS = (8_589_934_592, 8_589_934_592, 3_790_510_432)
-TE_PARTS = (8_589_934_592, 8_589_934_592, 8_589_934_592, 1_371_538_376)
-VAE_PARTS = (3_416_319_992,)
+# Compressed OCI blob sizes, as a registry reports them in layer descriptors.
+# They are deliberately different from the raw safetensors totals that
+# verify_weights.py and verify_image.py check after extraction.
+FL2VA_LAYERS = (4_512_345_678, 4_601_234_567, 2_045_678_901)
+TE_LAYERS = (4_712_345_678, 4_801_234_567, 4_890_123_456, 801_234_567)
+VAE_LAYERS = (1_987_654_321,)
 
 
 def merge_args(**overrides):
@@ -525,14 +536,18 @@ def merge_args(**overrides):
 
 
 def fake_registry():
-    """Build a registry with one runtime and the four real weight totals."""
+    """Build a registry with one runtime and four compressed weight groups."""
     registry = FakeRegistry()
     args = merge_args()
-    registry.add_image(args.runtime_tag, (11, 22, 33), base_size=5)
-    registry.add_image(args.fl2va_tag, FL2VA_PARTS)
-    registry.add_image(args.ref2va_tag, FL2VA_PARTS)
-    registry.add_image(args.te_tag, TE_PARTS)
-    registry.add_image(args.vae_tag, VAE_PARTS)
+    registry.add_image(
+        args.runtime_tag,
+        (512_345_678, 12_345_678, 1_234_567_890),
+        base_size=5,
+    )
+    registry.add_image(args.fl2va_tag, FL2VA_LAYERS)
+    registry.add_image(args.ref2va_tag, FL2VA_LAYERS)
+    registry.add_image(args.te_tag, TE_LAYERS)
+    registry.add_image(args.vae_tag, VAE_LAYERS)
     for field, tag in (
         ("runtime", args.runtime_tag),
         ("fl2va", args.fl2va_tag),
@@ -550,7 +565,6 @@ class MergeCompositionTest(unittest.TestCase):
     def test_combined_appends_runtime_then_weights(self):
         registry, args = fake_registry()
         document = merge_mod.combined(registry, args)
-        self.assertEqual(document["weight_bytes"], 72_498_421_376)
         weights = [
             layer
             for group in document["groups"]
@@ -559,7 +573,7 @@ class MergeCompositionTest(unittest.TestCase):
         self.assertEqual(len(weights), 11)
         self.assertEqual(
             [layer["size"] for layer in weights],
-            [*FL2VA_PARTS, *FL2VA_PARTS, *TE_PARTS, *VAE_PARTS],
+            [*FL2VA_LAYERS, *FL2VA_LAYERS, *TE_LAYERS, *VAE_LAYERS],
         )
         self.assertEqual(
             document["layers"][:len(registry.manifest(args.runtime_digest)["layers"])],
@@ -572,6 +586,38 @@ class MergeCompositionTest(unittest.TestCase):
         self.assertEqual(
             len(document["config"]["history"]), len(document["layers"])
         )
+        for layer in document["layers"]:
+            self.assertRegex(layer["digest"], r"^sha256:[0-9a-f]{64}$")
+            self.assertGreater(layer["size"], 0)
+        self.assertNotIn("weight_bytes", document)
+
+    def test_compressed_layer_sizes_are_not_raw_weight_totals(self):
+        """Compressed OCI sizes must never be compared with raw model bytes.
+
+        The previous gate summed descriptor sizes and required 72,498,421,376
+        bytes, so a real build would fail before publishing. These fake groups
+        use realistic compressed sizes that intentionally differ from the raw
+        safetensors totals, which the offline verifiers own.
+        """
+        registry, args = fake_registry()
+        document = merge_mod.combined(registry, args)
+        compressed = sum(
+            layer["size"] for group in document["groups"] for layer in group[0]
+        )
+        self.assertEqual(
+            compressed,
+            sum([*FL2VA_LAYERS, *FL2VA_LAYERS, *TE_LAYERS, *VAE_LAYERS]),
+        )
+        self.assertNotEqual(compressed, 72_498_421_376)
+        self.assertEqual(len(document["layers"]), 4 + 11)
+
+    def test_invalid_layer_descriptor_is_rejected(self):
+        registry, args = fake_registry()
+        registry.manifest(args.fl2va_digest)["layers"][-1]["size"] = 0
+        with self.assertRaisesRegex(
+            RuntimeError, "invalid compressed layer size"
+        ):
+            merge_mod.combined(registry, args)
 
     def test_check_only_never_publishes(self):
         registry, args = fake_registry()
@@ -914,6 +960,12 @@ class BuildAssetTest(unittest.TestCase):
         self.assertIn("comfy-kitchen==0.2.42", text)
         self.assertIn("comfy-aimdo==0.6.0", text)
         self.assertIn('"av>=17.1.0"', text)
+        self.assertIn(
+            "COPY --from=ghcr.io/astral-sh/uv:0.13.15@sha256:"
+            "9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 ",
+            text,
+        )
+        self.assertNotIn("uv:latest", text)
         self.assertIn("HF_HUB_OFFLINE=1", text)
         self.assertIn("TRANSFORMERS_OFFLINE=1", text)
         self.assertIn("git checkout \"$COMFYUI_COMMIT\"", text)
@@ -943,6 +995,12 @@ class BuildAssetTest(unittest.TestCase):
         self.assertIn('"--runtime-digest", required=True', text)
         self.assertIn("refusing to publish the latest tag", text)
 
+    def test_merge_helper_does_not_gate_on_raw_weight_bytes(self):
+        text = self.read("merge_minimax_h3.py")
+        self.assertNotIn("72_498_421_376", text)
+        self.assertNotIn("weight_bytes", text)
+        self.assertIn("compressed registry blob size", text)
+
     def test_cleanup_helper_targets_user_package_versions(self):
         text = self.read("cleanup_package_versions.py")
         self.assertIn(
@@ -952,6 +1010,88 @@ class BuildAssetTest(unittest.TestCase):
         self.assertIn('TEMP_TAGS = (', text)
         for tag in cleanup.TEMP_TAGS:
             self.assertIn(f'"{tag}"', text)
+
+    def workflow_sections(self):
+        """Split the jobs block into per-job text without a YAML dependency."""
+        text = WORKFLOW_FILE.read_text()
+        marker = "\njobs:\n"
+        jobs = text[text.index(marker) + len(marker):]
+        matches = list(re.finditer(r"(?m)^  ([a-z][a-z0-9-]*):\n", jobs))
+        sections = {}
+        for index, match in enumerate(matches):
+            end = (
+                matches[index + 1].start()
+                if index + 1 < len(matches)
+                else len(jobs)
+            )
+            sections[match.group(1)] = jobs[match.start():end]
+        return text, sections
+
+    def steps_of(self, section):
+        """Split one job section into its named steps."""
+        matches = list(re.finditer(r"(?m)^      - name: (.+)\n", section))
+        steps = {}
+        for index, match in enumerate(matches):
+            end = (
+                matches[index + 1].start()
+                if index + 1 < len(matches)
+                else len(section)
+            )
+            steps[match.group(1).strip()] = section[match.start():end]
+        return steps
+
+    def test_workflow_isolates_secrets_and_pins_actions(self):
+        text, sections = self.workflow_sections()
+        self.assertLess(text.index("  test:"), text.index("  build:"))
+        self.assertIn("needs: test", sections["build"])
+        self.assertNotIn("GHCR_PAT", sections["test"])
+        self.assertNotIn("GHCR_PAT", sections["cleanup-only"])
+        self.assertNotIn("secrets.", sections["test"])
+
+        pat_lines = [
+            line
+            for line in sections["build"].splitlines()
+            if "GHCR_PAT: ${{ secrets.GHCR_PAT }}" in line
+        ]
+        self.assertEqual(len(pat_lines), 4)
+        for line in pat_lines:
+            self.assertRegex(
+                line,
+                r"^ {10}GHCR_PAT: \$\{\{ secrets\.GHCR_PAT \}\}$",
+            )
+        build_steps = self.steps_of(sections["build"])
+        self.assertIn("GHCR_PAT", build_steps["Login to GHCR"])
+        self.assertIn("--password-stdin", build_steps["Login to GHCR"])
+        for name in (
+            "Check merge inputs before publishing",
+            "Merge final manifest",
+            "Verify published manifest",
+        ):
+            self.assertIn("GHCR_PAT", build_steps[name])
+        self.assertNotIn(
+            "GHCR_PAT", build_steps["Delete temporary package versions"]
+        )
+        self.assertNotIn(
+            "GHCR_PAT",
+            self.steps_of(sections["cleanup-only"])[
+                "Delete leftover temporary package versions"
+            ],
+        )
+        for section in ("build", "cleanup-only"):
+            self.assertIn(
+                "GH_TOKEN: ${{ github.token }}", sections[section]
+            )
+
+        uses = [
+            line.strip()
+            for line in text.splitlines()
+            if line.strip().startswith("uses:")
+        ]
+        self.assertTrue(uses)
+        for line in uses:
+            self.assertRegex(
+                line, r"^uses: \S+@[0-9a-f]{40}(?:\s+#.*)?$"
+            )
 
     def test_workflow_keeps_the_required_guards(self):
         text = WORKFLOW_FILE.read_text()
