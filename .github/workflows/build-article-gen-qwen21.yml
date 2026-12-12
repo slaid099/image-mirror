@@ -1,0 +1,395 @@
+name: Build article-gen:qwen21-turbo-int8-v1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  packages: write
+  contents: read
+
+concurrency:
+  group: build-article-gen-qwen21
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: article-gen:qwen21-turbo-int8-v1
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      GHCR_PAT: ${{ secrets.GHCR_PAT }}
+      IMAGE: ghcr.io/slaid099/article-gen:qwen21-turbo-int8-v1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift \
+            /usr/local/.ghcup /usr/local/julia* /usr/lib/jvm /opt/az \
+            /opt/microsoft /usr/local/aws-cli /usr/local/share/powershell \
+            /usr/local/lib/node_modules
+          sudo apt-get clean
+          sudo swapoff -a || true
+          sudo rm -f /swapfile
+          sudo docker system prune -af || true
+          df -h /
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        run: docker login ghcr.io -u slaid099 -p "$GHCR_PAT"
+
+      - name: Refuse to overwrite an existing final tag
+        run: |
+          set -euo pipefail
+          if output="$(docker buildx imagetools inspect "$IMAGE" 2>&1)"; then
+            echo "::error::$IMAGE already exists; refusing to overwrite"
+            exit 1
+          fi
+          if ! grep -qiE 'not found|manifest unknown|no such manifest' <<<"$output"; then
+            echo "::error::could not confirm that $IMAGE is absent"
+            echo "$output"
+            exit 1
+          fi
+          echo "$IMAGE does not exist yet"
+
+      - name: Snapshot unrelated tag digests
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/qwen21-tags
+          for tag in \
+            ghcr.io/slaid099/article-gen:zimage \
+            ghcr.io/slaid099/article-gen:h3-official \
+            ghcr.io/slaid099/article-gen:h3ming \
+            ghcr.io/slaid099/video-gen-2:ltx-2.5; do
+            name="${tag##*/}"
+            if docker buildx imagetools inspect --raw "$tag" \
+              >"/tmp/qwen21-tags/${name}.json" 2>/dev/null; then
+              digest="$(sha256sum "/tmp/qwen21-tags/${name}.json" | cut -d' ' -f1)"
+            else
+              digest="missing"
+            fi
+            printf '%s' "$digest" >"/tmp/qwen21-tags/${name}.digest"
+            echo "${tag} ${digest}"
+          done
+
+      - name: Build image
+        run: |
+          set -euo pipefail
+          docker build \
+            -f build/article-gen-qwen21/Dockerfile \
+            -t "$IMAGE" .
+          docker image ls "$IMAGE"
+          df -h /
+
+      - name: Verify baked weights
+        run: docker run --rm "$IMAGE" verify
+
+      - name: Composition check
+        run: |
+          docker run --rm --network none -i --entrypoint python3 "$IMAGE" - <<'PY'
+          import importlib.metadata
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          models = Path("/workspace/ComfyUI/models")
+          expected_weights = {
+              "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors":
+                  7_256_787_829,
+              "text_encoders/qwen3vl_8b_int8_convrot.safetensors":
+                  9_350_798_360,
+              "vae/qwen_image_2.1_vae_bf16.safetensors":
+                  675_509_688,
+          }
+          weight_suffixes = {".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf"}
+          found_weights = {
+              str(path.relative_to(models)): path.stat().st_size
+              for path in models.rglob("*")
+              if path.is_file()
+              and path.suffix.lower() in weight_suffixes
+              and not path.name.startswith("put_")
+          }
+          assert found_weights == expected_weights, found_weights
+          assert sum(expected_weights.values()) == 17_283_095_877
+          assert not list(models.rglob("*.part*")), "split model parts left in image"
+
+          for key in (
+              "HF_HUB_OFFLINE",
+              "TRANSFORMERS_OFFLINE",
+              "HF_HUB_DISABLE_TELEMETRY",
+              "DO_NOT_TRACK",
+              "PYTHONUNBUFFERED",
+              "UV_SYSTEM_PYTHON",
+          ):
+              assert os.environ.get(key) == "1", f"{key}={os.environ.get(key)}"
+
+          sshd_config = Path("/etc/ssh/sshd_config").read_text().lower()
+          for line in (
+              "permitrootlogin prohibit-password",
+              "passwordauthentication no",
+              "pubkeyauthentication yes",
+              "kbdinteractiveauthentication no",
+          ):
+              assert line in sshd_config, line
+
+          effective_sshd = subprocess.run(
+              ["/usr/sbin/sshd", "-T"],
+              check=True,
+              capture_output=True,
+              text=True,
+          ).stdout.lower()
+          sshd_settings = {}
+          for entry in effective_sshd.splitlines():
+              if entry.strip():
+                  name, _, value = entry.partition(" ")
+                  sshd_settings[name] = value
+          assert sshd_settings.get("passwordauthentication") == "no", sshd_settings
+          assert sshd_settings.get("permitrootlogin") in {
+              "prohibit-password",
+              "without-password",
+          }, sshd_settings
+          assert sshd_settings.get("pubkeyauthentication") == "yes", sshd_settings
+          assert sshd_settings.get("kbdinteractiveauthentication") == "no", sshd_settings
+
+          authorized_keys = Path("/root/.ssh/authorized_keys")
+          assert authorized_keys.is_file(), authorized_keys
+          assert oct(authorized_keys.stat().st_mode & 0o777) == "0o600", authorized_keys
+
+          import comfy_aimdo  # noqa: F401
+          import comfy_kitchen  # noqa: F401
+          import torch
+
+          assert importlib.metadata.version("comfy-kitchen") == "0.2.42"
+          assert importlib.metadata.version("comfy-aimdo") == "0.6.0"
+          av_version = importlib.metadata.version("av")
+          assert tuple(int(part) for part in av_version.split(".")[:3]) >= (17, 1, 0), av_version
+          assert torch.__version__.startswith("2.9.1+cu128"), torch.__version__
+
+          workflow_file = Path(
+              "/workspace/ComfyUI/user/default/workflows/"
+              "image_qwen21_turbo_t2i.json"
+          )
+          workflow = json.loads(workflow_file.read_text())
+          assert not workflow.get("definitions", {}).get("subgraphs"), "subgraph present"
+
+          expected_nodes = {
+              "UNETLoader",
+              "CLIPLoader",
+              "VAELoader",
+              "TextEncodeQwenImage21",
+              "EmptyLatentImage",
+              "ManualSigmas",
+              "KSamplerSelect",
+              "RandomNoise",
+              "QwenImage21Cache",
+              "CFGGuider",
+              "SamplerCustomAdvanced",
+              "VAEDecode",
+              "SaveImage",
+          }
+          nodes = {node["type"]: node for node in workflow["nodes"]}
+          assert set(nodes) == expected_nodes, sorted(set(nodes) ^ expected_nodes)
+          assert len(workflow["nodes"]) == len(expected_nodes)
+
+          def values(node_type):
+              return nodes[node_type].get("widgets_values")
+
+          assert values("UNETLoader") == [
+              "qwen_image_2.1_turbo_int8_convrot.safetensors",
+              "default",
+          ]
+          assert values("CLIPLoader") == [
+              "qwen3vl_8b_int8_convrot.safetensors",
+              "qwen_image",
+              "default",
+          ]
+          assert values("VAELoader") == ["qwen_image_2.1_vae_bf16.safetensors"]
+          assert values("TextEncodeQwenImage21") == ["", "", 1024]
+          assert values("EmptyLatentImage") == [864, 1536, 1]
+          assert values("KSamplerSelect") == ["euler"]
+          assert values("RandomNoise") == [0, "randomize"]
+          assert values("QwenImage21Cache") == ["auto", "default"]
+          assert values("CFGGuider") == [1]
+          assert values("SaveImage") == ["qwen"]
+
+          sigmas = [float(item) for item in values("ManualSigmas")[0].split(",")]
+          assert sigmas == [
+              1.0,
+              0.978453,
+              0.95418,
+              0.926626,
+              0.89508,
+              0.845148,
+              0.704534,
+              0.414568,
+              0.0,
+          ]
+          assert len(sigmas) - 1 == 8
+
+          links = [tuple(link) for link in workflow["links"]]
+
+          def linked(origin, target):
+              return any(
+                  link[1] == nodes[origin]["id"] and link[3] == nodes[target]["id"]
+                  for link in links
+              )
+
+          for origin, target in (
+              ("UNETLoader", "QwenImage21Cache"),
+              ("QwenImage21Cache", "CFGGuider"),
+              ("CLIPLoader", "TextEncodeQwenImage21"),
+              ("TextEncodeQwenImage21", "CFGGuider"),
+              ("EmptyLatentImage", "SamplerCustomAdvanced"),
+              ("ManualSigmas", "SamplerCustomAdvanced"),
+              ("KSamplerSelect", "SamplerCustomAdvanced"),
+              ("RandomNoise", "SamplerCustomAdvanced"),
+              ("CFGGuider", "SamplerCustomAdvanced"),
+              ("SamplerCustomAdvanced", "VAEDecode"),
+              ("VAEDecode", "SaveImage"),
+              ("VAELoader", "VAEDecode"),
+          ):
+              assert linked(origin, target), f"{origin} -> {target}"
+
+          guider_slots = sorted(
+              link[4]
+              for link in links
+              if link[1] == nodes["TextEncodeQwenImage21"]["id"]
+              and link[3] == nodes["CFGGuider"]["id"]
+          )
+          assert guider_slots == [1, 2], guider_slots
+
+          forbidden = {
+              "TextGenerateV2",
+              "PreviewAny",
+              "PrimitiveStringMultiline",
+              "ComfySwitchNode",
+              "ResolutionSelector",
+              "SaveImageAdvanced",
+          }
+          assert not (set(nodes) & forbidden), set(nodes) & forbidden
+
+          raw = workflow_file.read_text().lower()
+          for needle in (
+              "qwen_image_2.1_bf16",
+              "qwen_image_2.1_int8_convrot",
+              "qwen_image_2.1_turbo_bf16",
+              "qwen3vl_8b_bf16",
+              "qwen3vl_8b_w4a8",
+              "qwen3.5_9b_qwen_image_2.1_pe",
+              "textgeneratev2",
+              "previewany",
+              "primitivestringmultiline",
+              "comfyswitchnode",
+              "prompt enhancer",
+          ):
+              assert needle not in raw, needle
+
+          user_dir = Path("/workspace/ComfyUI/user")
+          baked = [
+              path
+              for path in user_dir.rglob("*")
+              if path.is_file()
+              and ("prompt" in path.name.lower() or "seed" in path.name.lower())
+          ]
+          assert not baked, baked
+          workflow_files = sorted(
+              path.name
+              for path in (user_dir / "default" / "workflows").glob("*.json")
+          )
+          assert workflow_files == ["image_qwen21_turbo_t2i.json"], workflow_files
+
+          print("Composition check passed: three weights, offline env, 8-step graph")
+          PY
+
+      - name: Offline ComfyUI boot check
+        run: |
+          set -euo pipefail
+          docker rm -f qwen21 >/dev/null 2>&1 || true
+          trap 'docker rm -f qwen21 >/dev/null 2>&1 || true' EXIT
+          docker run -d --network none --name qwen21 "$IMAGE"
+          ready=false
+          for attempt in $(seq 1 90); do
+            code="$(docker exec qwen21 curl -s -o /dev/null -w '%{http_code}' \
+              http://localhost:8188/ 2>/dev/null || true)"
+            if [ "$code" = "200" ]; then
+              echo "ComfyUI answered with HTTP 200 after ${attempt} checks"
+              ready=true
+              break
+            fi
+            if ! docker inspect -f '{{.State.Running}}' qwen21 | grep -q true; then
+              echo "::error::ComfyUI container exited before becoming ready"
+              docker logs qwen21
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$ready" != "true" ]; then
+            echo "::error::ComfyUI did not answer with HTTP 200"
+            docker logs qwen21
+            exit 1
+          fi
+          docker exec qwen21 curl -sf http://localhost:8188/object_info \
+            >/tmp/object_info.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          info = json.loads(Path("/tmp/object_info.json").read_text())
+          for node in ("TextEncodeQwenImage21", "QwenImage21Cache"):
+              assert node in info, node
+          print("object_info contains TextEncodeQwenImage21 and QwenImage21Cache")
+          PY
+          docker rm -f qwen21
+
+      - name: Refuse overwrite and confirm unrelated tags
+        run: |
+          set -euo pipefail
+          if output="$(docker buildx imagetools inspect "$IMAGE" 2>&1)"; then
+            echo "::error::$IMAGE appeared during the build; refusing to overwrite"
+            exit 1
+          fi
+          if ! grep -qiE 'not found|manifest unknown|no such manifest' <<<"$output"; then
+            echo "::error::could not confirm that $IMAGE is absent"
+            echo "$output"
+            exit 1
+          fi
+          for tag in \
+            ghcr.io/slaid099/article-gen:zimage \
+            ghcr.io/slaid099/article-gen:h3-official \
+            ghcr.io/slaid099/article-gen:h3ming \
+            ghcr.io/slaid099/video-gen-2:ltx-2.5; do
+            name="${tag##*/}"
+            if docker buildx imagetools inspect --raw "$tag" \
+              >"/tmp/qwen21-tags/${name}.current.json" 2>/dev/null; then
+              current="$(sha256sum "/tmp/qwen21-tags/${name}.current.json" | cut -d' ' -f1)"
+            else
+              current="missing"
+            fi
+            previous="$(cat "/tmp/qwen21-tags/${name}.digest")"
+            if [ "$current" != "$previous" ]; then
+              echo "::error::digest for $tag changed: $previous -> $current"
+              exit 1
+            fi
+            echo "unchanged: $tag ${current}"
+          done
+
+      - name: Push only the final tag
+        run: docker push "$IMAGE"
+
+      - name: Inspect final manifest
+        run: docker buildx imagetools inspect "$IMAGE"
+
+      - name: Report validation scope
+        if: always()
+        run: |
+          {
+            echo "## article-gen:qwen21-turbo-int8-v1"
+            echo ""
+            echo "CPU and offline validation only."
+            echo "Generations, GPU runs, VRAM, speed and quality were not tested."
+          } >>"$GITHUB_STEP_SUMMARY"
