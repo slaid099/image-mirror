@@ -1,0 +1,24 @@
+FROM alpine:3.21
+
+SHELL ["/bin/ash", "-o", "pipefail", "-c"]
+
+ARG H3_REVISION=4b53a35191437de05370da548e59aeabe2a5a09a
+
+RUN apk add --no-cache curl ca-certificates
+WORKDIR /workspace/ComfyUI/models
+RUN mkdir -p diffusion_models
+
+# 20,970,379,616 bytes in three layers below the 8 GiB limit.
+RUN curl -fL --retry 5 --retry-all-errors --range 0-8589934591 \
+    -o diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors.part00 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/${H3_REVISION}/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors" \
+    && test "$(stat -c%s diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors.part00)" -eq 8589934592
+RUN curl -fL --retry 5 --retry-all-errors --range 8589934592-17179869183 \
+    -o diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors.part01 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/${H3_REVISION}/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors" \
+    && test "$(stat -c%s diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors.part01)" -eq 8589934592
+RUN curl -fL --retry 5 --retry-all-errors --range 17179869184-20970379615 \
+    -o diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors.part02 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/${H3_REVISION}/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors" \
+    && test "$(stat -c%s diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors.part02)" -eq 3790510432 \
+    && test "$(cat diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors.part0* | sha256sum | cut -d' ' -f1)" = "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a"

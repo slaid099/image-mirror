@@ -1,0 +1,28 @@
+FROM alpine:3.21
+
+SHELL ["/bin/ash", "-o", "pipefail", "-c"]
+
+ARG H3_REVISION=4b53a35191437de05370da548e59aeabe2a5a09a
+
+RUN apk add --no-cache curl ca-certificates
+WORKDIR /workspace/ComfyUI/models
+RUN mkdir -p text_encoders
+
+# 27,141,342,152 bytes in four layers below the 8 GiB limit.
+RUN curl -fL --retry 5 --retry-all-errors --range 0-8589934591 \
+    -o text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part00 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/${H3_REVISION}/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors" \
+    && test "$(stat -c%s text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part00)" -eq 8589934592
+RUN curl -fL --retry 5 --retry-all-errors --range 8589934592-17179869183 \
+    -o text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part01 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/${H3_REVISION}/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors" \
+    && test "$(stat -c%s text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part01)" -eq 8589934592
+RUN curl -fL --retry 5 --retry-all-errors --range 17179869184-25769803775 \
+    -o text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part02 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/${H3_REVISION}/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors" \
+    && test "$(stat -c%s text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part02)" -eq 8589934592
+RUN curl -fL --retry 5 --retry-all-errors --range 25769803776-27141342151 \
+    -o text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part03 \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/${H3_REVISION}/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors" \
+    && test "$(stat -c%s text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part03)" -eq 1371538376 \
+    && test "$(cat text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part0* | sha256sum | cut -d' ' -f1)" = "bc2ced0fbea64757fa9acddccfc0b3f4819d1dcf1da6c124d690d368be283923"
