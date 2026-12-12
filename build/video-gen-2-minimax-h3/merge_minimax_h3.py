@@ -27,6 +27,8 @@ merge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(merge)
 
 DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
+EXPECTED_TOTAL_LAYERS = 30
+EXPECTED_WEIGHT_LAYERS = 11
 
 GroupSpec = namedtuple("GroupSpec", "key tag layers")
 
@@ -86,6 +88,24 @@ def pinned_image(registry, tag, digest, label):
             f"{tag} now points to {current}, expected {digest}"
         )
     return registry.manifest(digest)
+
+
+def resolve_digests(registry, args):
+    """Fill missing group digests from their current tags, read-only.
+
+    Recovery verification runs after the build and must not depend on digests
+    being passed again. The resolved values are still pinned: ``combined``
+    re-reads every tag and aborts if it moved.
+    """
+    for group in group_specs():
+        field = f"{group.key}_digest"
+        if getattr(args, field) is None:
+            setattr(args, field, tag_digest(
+                registry, getattr(args, f"{group.key}_tag")
+            ))
+    if args.runtime_digest is None:
+        args.runtime_digest = tag_digest(registry, args.runtime_tag)
+    return args
 
 
 def check_layer_descriptor(layer, label):
@@ -223,8 +243,8 @@ def merge_minimax(registry, args):
     return summary(registry, args, document)
 
 
-def verify_target(registry, args):
-    """Verify that the published final manifest matches the pinned inputs."""
+def _matching_target(registry, args):
+    """Return the published manifest and its recomposition after shape checks."""
     document = combined(registry, args)
     digest = tag_digest(registry, args.target_tag)
     manifest = registry.manifest(digest)
@@ -235,11 +255,56 @@ def verify_target(registry, args):
         raise RuntimeError(
             f"{args.target_tag} config does not match the runtime config"
         )
+    return document, digest, manifest
+
+
+def verify_target(registry, args):
+    """Verify that the published final manifest matches the pinned inputs."""
+    document, digest, manifest = _matching_target(registry, args)
     for descriptor in manifest["layers"]:
         registry.require_blob(descriptor["digest"])
     print(json.dumps({
         **summary(registry, args, document),
         "target_digest": digest,
+        "verified": True,
+    }, sort_keys=True))
+    return digest
+
+
+def verify_published(registry, args):
+    """Verify an already-published final image without publishing anything.
+
+    The group digests may be omitted (``resolve_digests`` fills them from the
+    temporary tags) but every tag is still re-read and pinned. The final
+    manifest must match the recomposed runtime plus weight groups, the exact
+    expected target digest when one is given, and the 30/11 layer contract.
+    """
+    document, digest, manifest = _matching_target(registry, args)
+    expected = getattr(args, "expected_target_digest", None)
+    if expected:
+        require_digest(expected, "expected-target")
+        if digest != expected:
+            raise RuntimeError(
+                f"{args.target_tag} is {digest}, expected {expected}"
+            )
+    total_layers = len(manifest["layers"])
+    weight_layers = sum(len(group[0]) for group in document["groups"])
+    if total_layers != EXPECTED_TOTAL_LAYERS:
+        raise RuntimeError(
+            f"{args.target_tag} has {total_layers} layers, "
+            f"expected {EXPECTED_TOTAL_LAYERS}"
+        )
+    if weight_layers != EXPECTED_WEIGHT_LAYERS:
+        raise RuntimeError(
+            f"{args.target_tag} has {weight_layers} weight layers, "
+            f"expected {EXPECTED_WEIGHT_LAYERS}"
+        )
+    for descriptor in manifest["layers"]:
+        registry.require_blob(descriptor["digest"])
+    print(json.dumps({
+        **summary(registry, args, document),
+        "target_digest": digest,
+        "expected_target_digest": expected or None,
         "verified": True,
     }, sort_keys=True))
     return digest
@@ -253,16 +318,17 @@ def main():
         help="GHCR repository that receives the final manifest",
     )
     parser.add_argument("--runtime-tag", default="minimax-h3-runtime")
-    parser.add_argument("--runtime-digest", required=True)
+    parser.add_argument("--runtime-digest", default=None)
     parser.add_argument("--fl2va-tag", default="minimax-h3-fl2va")
-    parser.add_argument("--fl2va-digest", required=True)
+    parser.add_argument("--fl2va-digest", default=None)
     parser.add_argument("--ref2va-tag", default="minimax-h3-ref2va")
-    parser.add_argument("--ref2va-digest", required=True)
+    parser.add_argument("--ref2va-digest", default=None)
     parser.add_argument("--te-tag", default="minimax-h3-te")
-    parser.add_argument("--te-digest", required=True)
+    parser.add_argument("--te-digest", default=None)
     parser.add_argument("--vae-tag", default="minimax-h3-vae")
-    parser.add_argument("--vae-digest", required=True)
+    parser.add_argument("--vae-digest", default=None)
     parser.add_argument("--target-tag", default="minimax-h3-v1")
+    parser.add_argument("--expected-target-digest", default=None)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--check-only", action="store_true",
@@ -272,13 +338,36 @@ def main():
         "--verify-target", action="store_true",
         help="compare the published final manifest with the pinned groups",
     )
+    mode.add_argument(
+        "--verify-published", action="store_true",
+        help="verify the already-published final image read-only; missing "
+             "group digests are resolved from the temporary tags",
+    )
     args = parser.parse_args()
     password = os.environ.get("GHCR_PAT")
     if not password:
         raise SystemExit("GHCR_PAT is required for registry access")
+    if not args.verify_published:
+        missing = [
+            f"--{field.replace('_', '-')}"
+            for field in (
+                "runtime_digest", "fl2va_digest", "ref2va_digest",
+                "te_digest", "vae_digest",
+            )
+            if getattr(args, field) is None
+        ]
+        if missing:
+            raise SystemExit(
+                "missing required options: " + ", ".join(missing)
+                + " (only --verify-published resolves them from tags)"
+            )
     registry = merge.Registry(
         "ghcr.io", args.repository, "slaid099", password
     )
+    if args.verify_published:
+        resolve_digests(registry, args)
+        verify_published(registry, args)
+        return 0
     if args.verify_target:
         verify_target(registry, args)
     else:

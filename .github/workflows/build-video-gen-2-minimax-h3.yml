@@ -7,6 +7,14 @@ on:
         description: Delete leftover temporary minimax-h3 package versions only
         type: boolean
         default: false
+      verify_published:
+        description: Verify the already-published minimax-h3-v1 without a full pull
+        type: boolean
+        default: false
+      expected_final_digest:
+        description: Expected final manifest digest for verify_published (sha256:...)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -16,8 +24,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate-inputs:
+    name: Validate dispatch inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse conflicting recovery inputs
+        if: ${{ inputs.verify_published && inputs.cleanup_only }}
+        run: |
+          echo "::error::verify_published and cleanup_only are mutually exclusive"
+          exit 1
+
+      - name: Validate expected final digest format
+        if: ${{ inputs.verify_published && inputs.expected_final_digest != '' }}
+        env:
+          EXPECTED_FINAL_DIGEST: ${{ inputs.expected_final_digest }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$EXPECTED_FINAL_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::expected_final_digest must be sha256:<64 lowercase hex>"
+            exit 1
+          fi
+
   test:
     name: Helper tests
+    needs: validate-inputs
     if: ${{ !inputs.cleanup_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -35,7 +68,7 @@ jobs:
   build:
     name: video-gen-2:minimax-h3-v1
     needs: test
-    if: ${{ !inputs.cleanup_only }}
+    if: ${{ !inputs.cleanup_only && !inputs.verify_published }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     permissions:
@@ -403,8 +436,200 @@ jobs:
             echo "GPU end-to-end generation, VRAM, audio/video decode and quality were not tested."
           } >>"$GITHUB_STEP_SUMMARY"
 
+  verify-published:
+    name: Verify published minimax-h3-v1 without a full pull
+    needs: test
+    if: ${{ inputs.verify_published }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      packages: read
+    env:
+      WEIGHTS_DIR: /tmp/minimax-h3-weights
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift \
+            /usr/local/.ghcup /usr/local/julia* /usr/lib/jvm /opt/az \
+            /opt/microsoft /usr/local/aws-cli /usr/local/share/powershell \
+            /usr/local/lib/node_modules
+          sudo apt-get clean
+          sudo swapoff -a || true
+          sudo rm -f /swapfile
+          sudo docker system prune -af || true
+          df -h /
+
+      - name: Login to GHCR
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+        run: |
+          set -euo pipefail
+          test -n "$GHCR_PAT"
+          printf '%s' "$GHCR_PAT" | docker login ghcr.io -u slaid099 --password-stdin
+
+      - name: Verify published manifest
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+          EXPECTED_FINAL_DIGEST: ${{ inputs.expected_final_digest }}
+        run: |
+          set -euo pipefail
+          args=(
+            --repository slaid099/video-gen-2
+            --target-tag minimax-h3-v1
+            --verify-published
+          )
+          if [ -n "$EXPECTED_FINAL_DIGEST" ]; then
+            args+=(--expected-target-digest "$EXPECTED_FINAL_DIGEST")
+          fi
+          python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
+            "${args[@]}" | tee /tmp/minimax-h3-published.json
+
+      - name: Pull only the runtime image
+        run: |
+          set -euo pipefail
+          runtime_digest="$(python3 -c \
+            'import json,sys; print(json.load(open(sys.argv[1]))["runtime_digest"])' \
+            /tmp/minimax-h3-published.json)"
+          if ! [[ "$runtime_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::unexpected runtime digest: $runtime_digest"
+            exit 1
+          fi
+          reference="ghcr.io/slaid099/video-gen-2@${runtime_digest}"
+          docker pull "$reference"
+          echo "Pulled runtime image $reference"
+          echo "RUNTIME_REF=$reference" >>"$GITHUB_ENV"
+
+      - name: Stream and verify weight layers
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+          EXPECTED_FINAL_DIGEST: ${{ inputs.expected_final_digest }}
+        run: |
+          set -euo pipefail
+          args=(
+            --repository slaid099/video-gen-2
+            --target-tag minimax-h3-v1
+            --weights-dir "$WEIGHTS_DIR"
+          )
+          if [ -n "$EXPECTED_FINAL_DIGEST" ]; then
+            args+=(--expected-digest "$EXPECTED_FINAL_DIGEST")
+          fi
+          python3 build/video-gen-2-minimax-h3/verify_published.py \
+            "${args[@]}" | tee /tmp/minimax-h3-stream.json
+
+      - name: Verify streamed weights
+        run: |
+          docker run --rm --network none \
+            -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
+            "$RUNTIME_REF" verify
+
+      - name: Repeat offline verification
+        run: |
+          docker run --rm --network none \
+            -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
+            "$RUNTIME_REF" verify
+
+      - name: Static composition check
+        run: |
+          docker run --rm --network none \
+            -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
+            --entrypoint python3 "$RUNTIME_REF" \
+            /usr/local/bin/verify_image.py
+
+      - name: Offline ComfyUI quick test
+        run: |
+          # The pinned ComfyUI calls torch.cuda.current_device() while importing
+          # comfy.model_management, so a driverless runner needs --cpu. Nothing
+          # is generated and no GPU is required.
+          docker run --rm --network none \
+            -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
+            --entrypoint python3 "$RUNTIME_REF" \
+            main.py --cpu --quick-test-for-ci
+
+      - name: Offline node registration check
+        run: |
+          set -euo pipefail
+          docker rm -f minimax-h3-verify >/dev/null 2>&1 || true
+          trap 'docker rm -f minimax-h3-verify >/dev/null 2>&1 || true' EXIT
+          docker run -d --network none --name minimax-h3-verify \
+            -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
+            --entrypoint python3 "$RUNTIME_REF" \
+            -u main.py --cpu --listen 0.0.0.0 --port 8188
+          ready=false
+          for attempt in $(seq 1 90); do
+            code="$(docker exec minimax-h3-verify curl -s -o /dev/null \
+              -w '%{http_code}' http://localhost:8188/ 2>/dev/null || true)"
+            if [ "$code" = "200" ]; then
+              echo "ComfyUI answered with HTTP 200 after ${attempt} checks"
+              ready=true
+              break
+            fi
+            if ! grep -q true <<<"$(docker inspect \
+              -f '{{.State.Running}}' minimax-h3-verify)"; then
+              echo "::error::ComfyUI container exited before becoming ready"
+              docker logs minimax-h3-verify
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$ready" != "true" ]; then
+            echo "::error::ComfyUI did not answer with HTTP 200"
+            docker logs minimax-h3-verify
+            exit 1
+          fi
+          docker exec minimax-h3-verify curl -sf \
+            http://localhost:8188/object_info \
+            >/tmp/minimax-h3-object-info.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          info = json.loads(Path("/tmp/minimax-h3-object-info.json").read_text())
+          for node in (
+              "EmptyMiniMaxH3LatentAV",
+              "MiniMaxH3ImageToVideo",
+              "MiniMaxH3AddGuide",
+              "MiniMaxH3ReferenceToVideo",
+              "UNETLoader",
+              "CLIPLoader",
+              "VAELoader",
+              "VAEDecode",
+              "VAEDecodeAudio",
+              "CreateVideo",
+              "SaveVideo",
+          ):
+              assert node in info, node
+          required = info["CLIPLoader"]["input"]["required"]
+          assert "minimax" in required["type"][0], required["type"][0]
+          reference = json.dumps(info["MiniMaxH3ReferenceToVideo"]["input"])
+          assert "ref_images" in reference, reference[:200]
+          assert "ref_image_" in reference, reference[:200]
+          print("All MiniMax H3 native nodes are registered")
+          PY
+          docker rm -f minimax-h3-verify
+
+      - name: Report recovery verification scope
+        if: always()
+        run: |
+          {
+            echo "## video-gen-2:minimax-h3-v1 recovery verification"
+            echo ""
+            echo "- Read-only verification: no build, push, merge or package deletion."
+            echo "- The final image was not pulled; its weight layers were streamed, verified and extracted."
+            echo "- Only the runtime image was pulled; streamed weights were mounted read-only at /workspace/ComfyUI/models."
+            echo "- CPU and offline validation only."
+            echo "- GPU end-to-end generation, VRAM, audio/video decode and quality were not tested."
+          } >>"$GITHUB_STEP_SUMMARY"
+
   cleanup-only:
     name: Delete temporary minimax-h3 versions
+    needs: validate-inputs
     if: ${{ inputs.cleanup_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
