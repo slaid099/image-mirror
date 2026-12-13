@@ -136,16 +136,153 @@ slaid099/image-mirror/
 │   ├── image-gen/
 │   │   ├── Dockerfile                 # Flux image-gen (Dockerfile.full + fixes)
 │   │   └── start.sh                    # ComfyUI startup (SSH + env + python main.py)
-│   └── video-gen/
-│       ├── Dockerfile                 # Wan2.1 video-gen (Dockerfile.fast + fixes)
-│       └── start.sh                   # ComfyUI startup (same structure)
+│   ├── video-gen/
+│   │   ├── Dockerfile                 # Wan2.1 video-gen (Dockerfile.fast + fixes)
+│   │   └── start.sh                   # ComfyUI startup (same structure)
+│   └── video-gen-2-minimax-h3/        # MiniMax H3 T2V/I2V/R2V + audio (see below)
+│       ├── Dockerfile                 # Runtime: ComfyUI + boot path, no weights
+│       ├── Dockerfile.fl2va           # Weight group: FL2V DiT (3 layers)
+│       ├── Dockerfile.ref2va          # Weight group: ref2v DiT (3 layers)
+│       ├── Dockerfile.text-encoder    # Weight group: int8 CLIP (4 layers)
+│       ├── Dockerfile.vae             # Weight group: video + audio VAE (1 layer)
+│       ├── Dockerfile.loras           # Weight group: 2 (lite) or 4 (full) LoRAs (1 layer)
+│       ├── boot.sh / start.sh         # Modes: boot, onstart, preflight, verify
+│       ├── h3_profile.py              # Full/Lite contract: tags, files, totals
+│       ├── preflight.py               # Live object_info check of the model set
+│       ├── validate_workflows.py      # Workflow docs vs live node schema
+│       ├── verify_weights.py          # Size/SHA gate and part join
+│       ├── verify_image.py            # Static composition + workflow contract
+│       ├── verify_published.py        # Stream published weight layers
+│       ├── merge_minimax_h3.py        # OCI merge, check, promote, re-verify
+│       ├── regroup_published.py       # Rebuild weight groups from a published image
+│       ├── cleanup_package_versions.py
+│       ├── push_image.sh              # Build+push one group with a retry
+│       ├── WORKFLOWS.md               # Node contract for users
+│       ├── workflows/api/             # Six shared T2V/I2V API presets
+│       ├── workflows/api-r2v/         # Three R2V presets (full only)
+│       └── tests/                     # Offline unittest suite
 └── .github/
     └── workflows/
         ├── build-image-gen.yml         # Manual build + push to GHCR
         ├── build-video-gen.yml         # Manual build + push to GHCR
+        ├── build-video-gen-2-minimax-h3.yml  # Candidate → verify → promote
         ├── test-push.yml              # PAT verification (dummy alpine)
         └── mirror.yml                  # GHCR → Docker Hub mirror
 ```
+
+## video-gen-2: MiniMax H3 Full and Lite profiles (T2V / I2V / R2V + audio)
+
+Two images share one runtime and one build workflow,
+`build-video-gen-2-minimax-h3.yml`, selected by the `profile` dispatch input
+(`full` by default):
+
+| Profile | Final tag | Workflows | Weight entries | Raw bytes | Weight layers | Manifest layers |
+|---|---|---|---|---|---|---|
+| `full` | `minimax-h3-v1` | 9 (T2V/I2V/R2V) | 16 | 80,323,193,368 | 12 | 33 (21 runtime) |
+| `lite` | `minimax-h3-lite-v1` | 6 (T2V/I2V) | 11 | 55,440,427,752 | 9 | 30 (21 runtime) |
+
+No `latest` tag. The current Full manifest is
+`sha256:77aab7f4b2a749a8eca60bd65933b970aad79fe8217e879a2ee6fd99e9ffff20`
+(the runtime-only rebuild that put the 20-step presets on the 1344×768 audio
+baseline). The ones before it,
+`sha256:ee433771250008e3942025495fe94502f6ebb41d68d7115ce14442df59074d22`
+and
+`sha256:463929b37e1661a491a9a9a5ea1a221223c3625a314bcc7fac6741389dcf1eb2`,
+are untagged and stay pullable by digest for rollback. This issue does not
+rebuild or move the published Full tag.
+
+- The runtime is shared: `pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime`,
+  ComfyUI `d7ccaa84794dd08136aaa27cb9ca005f64444fa9` (v0.47.4), torch
+  2.9.1+cu128, `comfy-kitchen==0.2.42`, `comfy-aimdo==0.6.0`, `av>=17.1.0`,
+  int8 CLIP. NVFP4 is rejected: it needs Blackwell (sm_100) and the target GPU
+  is Ampere. Both profiles keep 21 runtime layers.
+- The profile is baked as `/opt/h3/profile` and the
+  `dev.slaid098.minimax-h3.profile` label. `boot.sh`, `preflight.py`,
+  `verify_weights.py`, `verify_image.py`, `merge_minimax_h3.py`,
+  `verify_published.py`, `regroup_published.py` and
+  `cleanup_package_versions.py` resolve it through `h3_profile.py`; the runtime
+  env is never the contract. A missing marker in a built image, an unknown
+  name, or a marker/label that contradicts the request fails closed. An absent
+  label is the legacy Full case so the published Full image and its recovery
+  path keep working.
+- Full weights: two pruned int8 DiTs (FL2V and ref2v, three parts each), one
+  int8 text encoder (four parts), video and audio VAEs, and four turbo LoRAs.
+  Lite keeps the FL2V DiT, text encoder, both VAEs and the two FL2V LoRAs; it
+  physically excludes the three `ref2va` parts and the two ref2v LoRAs from
+  the merged files and OCI layers. `Dockerfile.loras` downloads the ref2v files
+  only in the Full branch; the runtime never deletes weights after a `COPY`.
+- Workflows: the six common T2V/I2V presets live once in `workflows/api/`; the
+  three R2V presets live in `workflows/api-r2v/`. The `h3-workflows` build stage
+  copies the selected set into `/opt/h3/workflows/` (9 for Full, 6 for Lite),
+  so the common JSON are byte-identical in both images and never duplicated in
+  the source tree. R2V capability is absent from Lite because neither its
+  configs nor its weights are baked; the shared ComfyUI may still register
+  `MiniMaxH3ReferenceToVideo`.
+- Presets: 20-step base (no LoRA), 8-step turbo LoRA, 4-step turbo LoRA, each
+  for T2V, I2V (first+last frame) and, in Full, R2V (reference woman). Every
+  20-step preset is the 1344×768 audio baseline with `res_multistep`/`simple`;
+  the 8-step presets keep the proven 544×960 canvas, and every 4-step preset
+  is 768×1344 because the FL2V 4-step LoRA is 768p-trained. 24 fps, 124 frames
+  (~5 s).
+- Workflows are API-format JSON only, with an empty prompt, `noise_seed: 0`,
+  `SaveVideo.format` as `{"format": "auto", "codec": {"codec": "auto"}}` and
+  `CreateVideo.audio` wired, so audio is never stripped. A silent graph sent by
+  Content Factory is not rewritten.
+
+The publish flow never overwrites a tag: build the selected profile's groups,
+publish its candidate (`minimax-h3-v1-candidate` or
+`minimax-h3-lite-v1-candidate`), stream and verify its weight layers, then
+delete the candidate version and `merge_minimax_h3.py --promote` the verified
+digest onto the profile's final tag. The old version becomes untagged and stays
+pullable by digest for rollback. Every group tag and the candidate are deleted
+afterwards. Full keeps its existing temporary tag names;
+Lite uses `minimax-h3-lite-{runtime,fl2va,te,vae,loras}` and has no ref2va
+group. Cleanup of one profile neither counts nor deletes the other profile's
+tags.
+
+- GHCR keeps a deleted tag resolving for as long as the manifest it pointed at
+  is still referenced, so `docker buildx imagetools inspect` cannot prove a
+  temporary tag is gone. Cleanup is confirmed through the package versions API
+  (`cleanup_package_versions.py --require-final` asserts the selected profile's
+  final state).
+- Recovery without a rebuild: dispatch with `verify_published=true`,
+  `profile=<full|lite>`, `target_tag=<profile>-candidate`, and
+  `expected_final_digest` plus `promote_digest` both set to the candidate
+  manifest. The `verify-published` job re-streams and verifies the candidate,
+  and `promote-verified` deletes it, promotes the digest and cleans up. A
+  cross-profile target fails on the label or the layer count.
+- Each group is built and pushed by `push_image.sh` with three attempts,
+  because GHCR sometimes answers the final blob PUT of a multi-gigabyte layer
+  with 400 while the BuildKit cache still holds the layers. The third argument
+  is the profile and becomes `--build-arg H3_PROFILE`.
+- Runtime-only change (scripts, workflows, presets) without new weights:
+  dispatch with `runtime_only=true` and `source_digest=<current manifest>`. The
+  build job skips the weight builds, `regroup_published.py --profile <p>` slices
+  the published image's last 12 (Full) or 9 (Lite) layers back into the
+  selected group tags (only the group configs are uploaded; layer blobs stay
+  untouched), and the normal candidate → streamed verify → promote → cleanup
+  chain runs unchanged.
+
+Local checks (no GPU, no Docker needed):
+
+```bash
+python3 -m unittest discover -s build/video-gen-2-minimax-h3/tests
+python3 -m unittest discover -s build/video-gen-2-minimax-h3/tests -k profile -v
+python3 build/video-gen-2-minimax-h3/verify_image.py \
+  --profile lite --skip-runtime --skip-weights --skip-workspace
+python3 build/video-gen-2-minimax-h3/verify_image.py \
+  --skip-runtime --skip-weights --skip-workspace
+bash -n build/video-gen-2-minimax-h3/boot.sh
+bash -n build/video-gen-2-minimax-h3/start.sh
+```
+
+The Lite command reads the six files in `workflows/api/`; the default Full
+command reads those six plus the three in `workflows/api-r2v/`. Pointing Lite
+at a nine-file directory (for example `--workflows` at a copy of both source
+directories) must fail with `unexpected workflow files`.
+
+The CI still runs only CPU/offline checks: GPU generation, VRAM, audio/video
+decode and visual quality remain untested by it.
 
 ## Model Downloads
 
