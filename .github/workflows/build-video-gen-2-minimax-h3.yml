@@ -216,31 +216,17 @@ jobs:
           test -n "$GHCR_PAT"
           printf '%s' "$GHCR_PAT" | docker login ghcr.io -u slaid099 --password-stdin
 
-      - name: Refuse to overwrite tags and keep latest absent
+      - name: Refuse leftover temporary versions and keep latest absent
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          refuse_absent() {
-            local reference="$1"
-            local output
-            if output="$(docker buildx imagetools inspect "$reference" 2>&1)"; then
-              echo "::error::$reference already exists; refusing to overwrite. Run the workflow with cleanup_only=true first if a previous build failed."
-              exit 1
-            fi
-            if ! grep -qiE 'not found|manifest unknown|no such manifest' <<<"$output"; then
-              echo "::error::could not confirm that $reference is absent"
-              echo "$output"
-              exit 1
-            fi
-            echo "$reference is absent"
-          }
-          refuse_absent "$CANDIDATE_IMAGE"
-          refuse_absent "$RUNTIME_IMAGE"
-          refuse_absent "$FL2VA_IMAGE"
-          refuse_absent "$REF2VA_IMAGE"
-          refuse_absent "$TE_IMAGE"
-          refuse_absent "$VAE_IMAGE"
-          refuse_absent "$LORAS_IMAGE"
-          refuse_absent ghcr.io/slaid099/video-gen-2:latest
+          # A previously promoted candidate tag keeps resolving as a ghost of
+          # the live final manifest, so tag resolution cannot prove absence.
+          # The package versions API is authoritative: a real leftover version
+          # fails here, a ghost does not.
+          python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --assert-absent
 
       - name: Snapshot unrelated tag digest
         run: |
@@ -369,10 +355,6 @@ jobs:
           GHCR_PAT: ${{ secrets.GHCR_PAT }}
         run: |
           set -euo pipefail
-          if docker buildx imagetools inspect "$CANDIDATE_IMAGE" >/dev/null 2>&1; then
-            echo "::error::$CANDIDATE_IMAGE appeared during the build; refusing to overwrite"
-            exit 1
-          fi
           python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
             --repository slaid099/video-gen-2 \
             --runtime-tag minimax-h3-runtime \
@@ -387,7 +369,8 @@ jobs:
             --vae-digest "${{ steps.digests.outputs.vae }}" \
             --loras-tag minimax-h3-loras \
             --loras-digest "${{ steps.digests.outputs.loras }}" \
-            --target-tag minimax-h3-v1-candidate
+            --target-tag minimax-h3-v1-candidate \
+            --replace-tag
           docker buildx imagetools inspect "$CANDIDATE_IMAGE"
 
       - name: Capture candidate digest

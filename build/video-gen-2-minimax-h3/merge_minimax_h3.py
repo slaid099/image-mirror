@@ -308,13 +308,21 @@ def merge_minimax(registry, args):
     """Publish the final manifest or, with --check-only, validate the inputs."""
     if args.target_tag == "latest":
         raise RuntimeError("refusing to publish the latest tag")
+    replace_tag = getattr(args, "replace_tag", False)
+    if replace_tag and args.target_tag != "minimax-h3-v1-candidate":
+        raise RuntimeError(
+            "--replace-tag is only allowed for minimax-h3-v1-candidate"
+        )
     document = combined(registry, args)
     if args.check_only:
         print(json.dumps({
             **summary(registry, args, document), "published": False,
         }, sort_keys=True))
         return summary(registry, args, document)
-    if optional_tag_digest(registry, args.target_tag) is not None:
+    if (
+        optional_tag_digest(registry, args.target_tag) is not None
+        and not replace_tag
+    ):
         raise RuntimeError(
             f"{args.target_tag} already exists; refusing to overwrite it"
         )
@@ -478,6 +486,12 @@ def main():
     parser.add_argument("--loras-digest", default=None)
     parser.add_argument("--target-tag", default="minimax-h3-v1")
     parser.add_argument("--expected-target-digest", default=None)
+    parser.add_argument(
+        "--replace-tag", action="store_true",
+        help="replace the candidate tag even when GHCR still resolves it as a "
+             "ghost of the live final manifest; the caller proves through the "
+             "package versions API that no version carries it",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--check-only", action="store_true",

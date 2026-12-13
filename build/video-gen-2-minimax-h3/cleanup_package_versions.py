@@ -363,6 +363,40 @@ def check_access():
     return present
 
 
+def assert_absent():
+    """Refuse to start when a temporary version still exists.
+
+    A tag is not a reliable existence signal on GHCR: after a promotion the
+    deleted candidate tag keeps resolving for as long as its manifest is the
+    live final manifest. The package versions API is authoritative here, so a
+    ghost tag does not block a rebuild while a real leftover version does.
+    """
+    versions = load_versions()
+    problems = []
+    present = [tag for tag in TEMP_TAGS if ids_with_tag(versions, tag)]
+    if present:
+        problems.append(
+            f"temporary tags are still present: {present}; run the workflow "
+            "with cleanup_only=true first"
+        )
+    if ids_with_tag(versions, "latest"):
+        problems.append(f"{PACKAGE}:latest must stay absent")
+    if problems:
+        raise CleanupError("; ".join(problems))
+    print(
+        json.dumps(
+            {
+                "package": f"{OWNER}/{PACKAGE}",
+                "asserted_absent": True,
+                "temporary_tags_present": [],
+                "versions": len(versions),
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+
+
 def cleanup(require_final=True):
     """Run the guarded, idempotent cleanup and print a machine-readable summary."""
     versions = load_versions()
@@ -464,9 +498,21 @@ def main():
         action="store_true",
         help="only prove github.token can read the versions; delete nothing",
     )
+    parser.add_argument(
+        "--assert-absent",
+        action="store_true",
+        help="fail unless no version carries a temporary tag and latest is "
+             "absent; deletes nothing",
+    )
     args = parser.parse_args()
     try:
-        if args.check:
+        if args.assert_absent:
+            if args.only_tag or args.check:
+                raise CleanupError(
+                    "--assert-absent is exclusive with --check and --only-tag"
+                )
+            assert_absent()
+        elif args.check:
             if args.only_tag:
                 raise CleanupError("--check and --only-tag are exclusive")
             check_access()

@@ -689,6 +689,7 @@ def merge_args(**overrides):
         "expected_target_digest": None,
         "check_only": False,
         "verify_target": False,
+        "replace_tag": False,
     }
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -798,6 +799,22 @@ class MergeCompositionTest(unittest.TestCase):
         registry, args = fake_registry()
         registry.tags[args.target_tag] = sha("existing")
         with self.assertRaisesRegex(RuntimeError, "already exists"):
+            merge_mod.merge_minimax(registry, args)
+        self.assertEqual(registry.published, [])
+
+    def test_replace_tag_replaces_a_ghost_candidate_only(self):
+        registry, args = fake_registry()
+        args.target_tag = "minimax-h3-v1-candidate"
+        registry.tags[args.target_tag] = sha("ghost")
+        args.replace_tag = True
+        merge_mod.merge_minimax(registry, args)
+        self.assertEqual(registry.published, ["minimax-h3-v1-candidate"])
+
+    def test_replace_tag_is_refused_for_the_final_tag(self):
+        registry, args = fake_registry()
+        registry.tags[args.target_tag] = sha("ghost")
+        args.replace_tag = True
+        with self.assertRaisesRegex(RuntimeError, "candidate"):
             merge_mod.merge_minimax(registry, args)
         self.assertEqual(registry.published, [])
 
@@ -1289,6 +1306,26 @@ class CleanupGuardTest(unittest.TestCase):
         with mock.patch.object(cleanup, "load_versions", return_value=versions):
             with self.assertRaisesRegex(cleanup.CleanupError, "latest"):
                 cleanup.check_access()
+
+    def test_assert_absent_accepts_a_clean_package(self):
+        versions = self.base_versions()[:2]
+        with mock.patch.object(cleanup, "load_versions", return_value=versions):
+            cleanup.assert_absent()
+
+    def test_assert_absent_refuses_a_leftover_temporary_version(self):
+        versions = self.base_versions()
+        with mock.patch.object(cleanup, "load_versions", return_value=versions):
+            with self.assertRaisesRegex(
+                cleanup.CleanupError, "cleanup_only=true"
+            ):
+                cleanup.assert_absent()
+
+    def test_assert_absent_refuses_latest_even_without_temp_tags(self):
+        versions = self.base_versions()[:2]
+        versions.append(version(9, "sha256:latest", ["latest"]))
+        with mock.patch.object(cleanup, "load_versions", return_value=versions):
+            with self.assertRaisesRegex(cleanup.CleanupError, "latest"):
+                cleanup.assert_absent()
 
 
 class CleanupApiTest(unittest.TestCase):
@@ -1885,6 +1922,18 @@ class BuildAssetTest(unittest.TestCase):
         self.assertIn("--source-tag minimax-h3-v1", regroup)
         self.assertIn("--source-digest", regroup)
         self.assertNotIn("docker build", regroup)
+
+    def test_candidate_replacement_is_guarded_by_the_package_api(self):
+        """A promoted candidate stays resolvable, so tags cannot prove absence."""
+        _text, sections = self.workflow_sections()
+        steps = self.steps_of(sections["build"])
+        guard = steps["Refuse leftover temporary versions and keep latest absent"]
+        self.assertIn("cleanup_package_versions.py", guard)
+        self.assertIn("--assert-absent", guard)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", guard)
+        self.assertNotIn("imagetools inspect", guard)
+        self.assertNotIn("refuse_absent", sections["build"])
+        self.assertIn("--replace-tag", steps["Merge candidate manifest"])
 
     def test_promote_only_path_reruns_the_verification_first(self):
         text, sections = self.workflow_sections()
