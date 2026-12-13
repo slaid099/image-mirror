@@ -612,17 +612,18 @@ jobs:
             --require-final | tee /tmp/minimax-h3-cleanup.json
 
       - name: Confirm final state and unrelated tag
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          docker buildx imagetools inspect "$FINAL_IMAGE"
-          bash build/video-gen-2-minimax-h3/confirm_absent.sh \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-runtime \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-fl2va \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-ref2va \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-te \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-vae \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-loras \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate
+          # The package API is authoritative: GHCR keeps a deleted tag
+          # resolving for as long as its manifest is still referenced, so
+          # `imagetools inspect` cannot prove absence here.
+          python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --require-final | tee /tmp/minimax-h3-confirm.json
+          digest="$(docker buildx imagetools inspect \
+            --format '{{.Manifest.Digest}}' "$FINAL_IMAGE")"
+          export CONFIRMED_FINAL_DIGEST="$digest"
           if docker buildx imagetools inspect ghcr.io/slaid099/video-gen-2:latest \
             >/dev/null 2>&1; then
             echo "::error::video-gen-2:latest must stay absent"
@@ -638,15 +639,18 @@ jobs:
           fi
           python3 - <<'PY'
           import json
+          import os
           from pathlib import Path
 
-          summary = json.loads(Path("/tmp/minimax-h3-cleanup.json").read_text().strip().splitlines()[-1])
+          summary = json.loads(
+              Path("/tmp/minimax-h3-confirm.json").read_text().strip().splitlines()[-1]
+          )
+          expected = os.environ["CONFIRMED_FINAL_DIGEST"]
           assert summary["verified"] is True, summary
           assert summary["final_present"] is True, summary
-          assert summary["final_digest"], summary
-          print("Cleanup summary is verified:", summary["final_digest"])
+          assert summary["final_digest"] == expected, (summary, expected)
+          print("Final image, ltx-2.5 and cleanup state confirmed:", expected)
           PY
-          echo "Final image, ltx-2.5 and cleanup state confirmed"
 
       - name: Report validation scope
         if: always()
@@ -964,17 +968,18 @@ jobs:
             --require-final | tee /tmp/minimax-h3-cleanup.json
 
       - name: Confirm final state and unrelated tag
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          docker buildx imagetools inspect "$FINAL_IMAGE"
-          bash build/video-gen-2-minimax-h3/confirm_absent.sh \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-runtime \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-fl2va \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-ref2va \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-te \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-vae \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-loras \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate
+          # The package API is authoritative: GHCR keeps a deleted tag
+          # resolving for as long as its manifest is still referenced, so
+          # `imagetools inspect` cannot prove absence here.
+          python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --require-final | tee /tmp/minimax-h3-confirm.json
+          digest="$(docker buildx imagetools inspect \
+            --format '{{.Manifest.Digest}}' "$FINAL_IMAGE")"
+          export CONFIRMED_FINAL_DIGEST="$digest"
           if docker buildx imagetools inspect ghcr.io/slaid099/video-gen-2:latest \
             >/dev/null 2>&1; then
             echo "::error::video-gen-2:latest must stay absent"
@@ -990,15 +995,18 @@ jobs:
           fi
           python3 - <<'PY'
           import json
+          import os
           from pathlib import Path
 
-          summary = json.loads(Path("/tmp/minimax-h3-cleanup.json").read_text().strip().splitlines()[-1])
+          summary = json.loads(
+              Path("/tmp/minimax-h3-confirm.json").read_text().strip().splitlines()[-1]
+          )
+          expected = os.environ["CONFIRMED_FINAL_DIGEST"]
           assert summary["verified"] is True, summary
           assert summary["final_present"] is True, summary
-          assert summary["final_digest"], summary
-          print("Cleanup summary is verified:", summary["final_digest"])
+          assert summary["final_digest"] == expected, (summary, expected)
+          print("Final image, ltx-2.5 and cleanup state confirmed:", expected)
           PY
-          echo "Final image, ltx-2.5 and cleanup state confirmed"
 
       - name: Report promotion scope
         if: always()
@@ -1052,14 +1060,9 @@ jobs:
       - name: Confirm cleanup state and unrelated tag
         run: |
           set -euo pipefail
-          bash build/video-gen-2-minimax-h3/confirm_absent.sh \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-runtime \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-fl2va \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-ref2va \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-te \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-vae \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-loras \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate
+          # GHCR keeps a deleted tag resolving while its manifest is still
+          # referenced, so absence is proven by the package API above, not by
+          # `imagetools inspect`.
           if docker buildx imagetools inspect ghcr.io/slaid099/video-gen-2:latest \
             >/dev/null 2>&1; then
             echo "::error::video-gen-2:latest must stay absent"

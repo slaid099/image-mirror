@@ -1682,9 +1682,9 @@ class BuildAssetTest(unittest.TestCase):
         cleanup_step = steps["Delete temporary package versions"]
         self.assertIn("--require-final", cleanup_step)
         final = steps["Confirm final state and unrelated tag"]
-        for tag in cleanup.TEMP_TAGS:
-            if tag != "minimax-h3-v1-candidate":
-                self.assertIn(tag, final)
+        self.assertIn("cleanup_package_versions.py", final)
+        self.assertIn("--require-final", final)
+        self.assertIn("CONFIRMED_FINAL_DIGEST", final)
         self.assertIn("ltx-2.5", final)
         self.assertIn("latest must stay absent", final)
         self.assertNotIn("docker pull", sections["promote"])
@@ -1722,22 +1722,24 @@ class BuildAssetTest(unittest.TestCase):
         self.assertIn("--provenance=false --sbom=false --push", text)
         subprocess.run(["bash", "-n", str(helper)], check=True)
 
-    def test_cleanup_confirmation_tolerates_ghcr_tag_lag(self):
-        """GHCR keeps a deleted tag resolving briefly; do not fail on it."""
+    def test_cleanup_confirmation_trusts_the_package_api(self):
+        """GHCR keeps a deleted tag resolving while its manifest is live."""
         _text, sections = self.workflow_sections()
-        for name in ("promote", "promote-verified", "cleanup-only"):
+        for name in ("promote", "promote-verified"):
             steps = self.steps_of(sections[name])
-            users = [
-                script for script in steps.values()
-                if "confirm_absent.sh" in script
-            ]
-            self.assertEqual(len(users), 1, name)
-            self.assertNotIn("still resolves after cleanup", sections[name])
-        helper = BUILD_DIR / "confirm_absent.sh"
-        text = helper.read_text()
-        self.assertIn("attempts=${ATTEMPTS:-24}", text)
-        self.assertIn("still resolves after $attempts checks", text)
-        subprocess.run(["bash", "-n", str(helper)], check=True)
+            confirm = steps["Confirm final state and unrelated tag"]
+            self.assertIn("cleanup_package_versions.py", confirm)
+            self.assertIn("--require-final", confirm)
+            self.assertIn("CONFIRMED_FINAL_DIGEST", confirm)
+            self.assertIn('summary["final_digest"] == expected', confirm)
+        confirm = self.steps_of(sections["cleanup-only"])[
+            "Confirm cleanup state and unrelated tag"
+        ]
+        self.assertIn('summary["verified"] is True', confirm)
+        self.assertNotIn("imagetools inspect ghcr.io/slaid099/video-gen-2:minimax-h3", confirm)
+        for name in ("promote", "promote-verified", "cleanup-only"):
+            self.assertNotIn("still resolves", sections[name])
+            self.assertNotIn("confirm_absent.sh", sections[name])
 
     def test_promote_only_path_reruns_the_verification_first(self):
         text, sections = self.workflow_sections()
