@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Stream and verify the published MiniMax H3 weight layers without a full pull.
 
-The final image is 64.63 GiB compressed and cannot be pulled on a standard
-runner. This helper reads only the registry manifest and its last eleven
-(weight) layer blobs, decompresses each layer as a stream, writes the exact
-weight files to a workspace directory and verifies:
+The final image is far larger than a standard runner can pull (the weight bytes
+alone are 80,323,193,368). This helper reads only the registry manifest and its
+last twelve (weight) layer blobs, decompresses each layer as a stream, writes
+the exact weight files to a workspace directory and verifies:
 
 * the compressed layer digest and byte count from the manifest descriptor;
 * the uncompressed layer digest from the config's ``diff_ids``;
@@ -35,8 +35,8 @@ import merge_minimax_h3 as merge_mod
 import verify_weights
 
 CHUNK_SIZE = 8 * 1024 * 1024
-EXPECTED_TOTAL_LAYERS = 30
-EXPECTED_WEIGHT_LAYERS = 11
+EXPECTED_TOTAL_LAYERS = 33
+EXPECTED_WEIGHT_LAYERS = 12
 MODEL_PREFIX = "workspace/ComfyUI/models/"
 
 

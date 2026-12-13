@@ -1,0 +1,35 @@
+FROM alpine:3.21
+
+SHELL ["/bin/ash", "-o", "pipefail", "-c"]
+
+# The four turbo LoRAs, one OCI layer: 7,824,771,992 bytes raw, below the
+# 8 GiB layer limit. Three files come from Comfy-Org/MiniMax-H3, the ref2v
+# 8-step LoRA only exists in lightx2v/Minimax-h3-Turbo. Every file is pinned to
+# an exact revision, size and SHA-256.
+ARG H3_REVISION=4b53a35191437de05370da548e59aeabe2a5a09a
+ARG TURBO_REVISION=30f485ed874aa44c8183348ad361c5eabad318da
+
+RUN apk add --no-cache curl ca-certificates
+WORKDIR /workspace/ComfyUI/models
+RUN mkdir -p loras
+
+RUN curl -fL --retry 5 --retry-all-errors \
+        -o loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors \
+        "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/${H3_REVISION}/loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors" \
+    && curl -fL --retry 5 --retry-all-errors \
+        -o loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors \
+        "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/${H3_REVISION}/loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors" \
+    && curl -fL --retry 5 --retry-all-errors \
+        -o loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors \
+        "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/${H3_REVISION}/loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors" \
+    && curl -fL --retry 5 --retry-all-errors \
+        -o loras/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors \
+        "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/${TURBO_REVISION}/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors" \
+    && test "$(stat -c%s loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors)" -eq 1956193000 \
+    && test "$(stat -c%s loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors)" -eq 1956192992 \
+    && test "$(stat -c%s loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors)" -eq 1956193000 \
+    && test "$(stat -c%s loras/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors)" -eq 1956193000 \
+    && echo "2339acdf19bfe123f46b971ea35d367a84adb85de43627e1eceafa5a5b2b111e  loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors" | sha256sum -c - \
+    && echo "c396a9a06f58399e9df9754b18299818d84a2ddd371724ba48fe4a41221437dc  loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors" | sha256sum -c - \
+    && echo "5b9ab5ade15d0775676d01a907268a69a1468dc6033b3b0d3ded5502f3ebb84c  loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors" | sha256sum -c - \
+    && echo "6a56f41ab4229c9dd845b9501bbd475ee57e112d846cf2e819d534a1ae928c5a  loras/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors" | sha256sum -c -

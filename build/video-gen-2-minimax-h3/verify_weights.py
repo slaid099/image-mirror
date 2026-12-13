@@ -2,11 +2,11 @@
 """Verify or join the pinned MiniMax H3 video weights without a GPU.
 
 The image never downloads weights. GHCR carries the two video DiTs and the text
-encoder as ``.part00``, ``.part01`` ... segments below the 8 GiB layer limit and
-the two VAEs as full files. ``verify`` hashes the segments as a stream and never
-allocates a copy; a normal start joins the segments once, verifies the joined
-bytes and removes the segments. Any foreign, missing or out-of-order segment
-fails closed.
+encoder as ``.part00``, ``.part01`` ... segments below the 8 GiB layer limit, and
+the two VAEs and the four turbo LoRAs as full files. ``verify`` hashes the
+segments as a stream and never allocates a copy; a normal start joins the
+segments once, verifies the joined bytes and removes the segments. Any foreign,
+missing or out-of-order segment fails closed.
 """
 
 import argparse
@@ -20,6 +20,15 @@ CHUNK_SIZE = 8 * 1024 * 1024
 PART_INDEX = re.compile(r"\d{2}")
 
 # relative path -> (size in bytes, sha256, expected part sizes or None)
+#
+# All non-LoRA files come from Comfy-Org/MiniMax-H3 at the pinned revision
+# 4b53a35191437de05370da548e59aeabe2a5a09a. The ref2v 8-step LoRA only exists in
+# lightx2v/Minimax-h3-Turbo at the pinned revision
+# 30f485ed874aa44c8183348ad361c5eabad318da. Every digest below was read from
+# the LFS pointer at that revision, not from a mutable main branch.
+#
+# The text encoder stays int8: NVFP4 needs Blackwell (sm_100) and A100 is
+# Ampere, so the nvfp4 weights from the unbuilt fat spec cannot run there.
 EXPECTED = {
     "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors": (
         20_970_379_616,
@@ -44,6 +53,26 @@ EXPECTED = {
     "vae/minimax_h3_audio_vae_fp32.safetensors": (
         605_254_808,
         "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48",
+        None,
+    ),
+    "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors": (
+        1_956_193_000,
+        "2339acdf19bfe123f46b971ea35d367a84adb85de43627e1eceafa5a5b2b111e",
+        None,
+    ),
+    "loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors": (
+        1_956_192_992,
+        "c396a9a06f58399e9df9754b18299818d84a2ddd371724ba48fe4a41221437dc",
+        None,
+    ),
+    "loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors": (
+        1_956_193_000,
+        "5b9ab5ade15d0775676d01a907268a69a1468dc6033b3b0d3ded5502f3ebb84c",
+        None,
+    ),
+    "loras/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors": (
+        1_956_193_000,
+        "6a56f41ab4229c9dd845b9501bbd475ee57e112d846cf2e819d534a1ae928c5a",
         None,
     ),
 }

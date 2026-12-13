@@ -136,16 +136,109 @@ slaid099/image-mirror/
 │   ├── image-gen/
 │   │   ├── Dockerfile                 # Flux image-gen (Dockerfile.full + fixes)
 │   │   └── start.sh                    # ComfyUI startup (SSH + env + python main.py)
-│   └── video-gen/
-│       ├── Dockerfile                 # Wan2.1 video-gen (Dockerfile.fast + fixes)
-│       └── start.sh                   # ComfyUI startup (same structure)
+│   ├── video-gen/
+│   │   ├── Dockerfile                 # Wan2.1 video-gen (Dockerfile.fast + fixes)
+│   │   └── start.sh                   # ComfyUI startup (same structure)
+│   └── video-gen-2-minimax-h3/        # MiniMax H3 T2V/I2V/R2V + audio (see below)
+│       ├── Dockerfile                 # Runtime: ComfyUI + boot path, no weights
+│       ├── Dockerfile.fl2va           # Weight group: FL2V DiT (3 layers)
+│       ├── Dockerfile.ref2va          # Weight group: ref2v DiT (3 layers)
+│       ├── Dockerfile.text-encoder    # Weight group: int8 CLIP (4 layers)
+│       ├── Dockerfile.vae             # Weight group: video + audio VAE (1 layer)
+│       ├── Dockerfile.loras           # Weight group: 4 turbo LoRAs (1 layer)
+│       ├── boot.sh / start.sh         # Modes: boot, onstart, preflight, verify
+│       ├── preflight.py               # Live object_info check of the model set
+│       ├── validate_workflows.py      # Workflow docs vs live node schema
+│       ├── verify_weights.py          # Size/SHA gate and part join
+│       ├── verify_image.py            # Static composition + workflow contract
+│       ├── verify_published.py        # Stream published weight layers
+│       ├── merge_minimax_h3.py        # OCI merge, check, promote, re-verify
+│       ├── regroup_published.py       # Rebuild weight groups from a published image
+│       ├── cleanup_package_versions.py
+│       ├── push_image.sh              # Build+push one group with a retry
+│       ├── WORKFLOWS.md               # Node contract for users
+│       ├── workflows/api/             # Nine API-format presets
+│       └── tests/                     # Offline unittest suite
 └── .github/
     └── workflows/
         ├── build-image-gen.yml         # Manual build + push to GHCR
         ├── build-video-gen.yml         # Manual build + push to GHCR
+        ├── build-video-gen-2-minimax-h3.yml  # Candidate → verify → promote
         ├── test-push.yml              # PAT verification (dummy alpine)
         └── mirror.yml                  # GHCR → Docker Hub mirror
 ```
+
+## video-gen-2: MiniMax H3 universal (T2V / I2V / R2V + audio)
+
+One image, `ghcr.io/slaid099/video-gen-2:minimax-h3-v1`, built by
+`build-video-gen-2-minimax-h3.yml`. No `latest` tag. The current manifest is
+`sha256:77aab7f4b2a749a8eca60bd65933b970aad79fe8217e879a2ee6fd99e9ffff20`
+(the runtime-only rebuild that put the 20-step presets on the 1344×768 audio
+baseline). The ones before it,
+`sha256:ee433771250008e3942025495fe94502f6ebb41d68d7115ce14442df59074d22`
+and
+`sha256:463929b37e1661a491a9a9a5ea1a221223c3625a314bcc7fac6741389dcf1eb2`,
+are untagged and stay pullable by digest for rollback.
+
+- The merged manifest has 33 layers: 21 runtime layers plus the 12 weight
+  layers. The 21 is the runtime image as built (19 base plus the H3 scripts
+  and the ComfyUI fixups), not a fixed number to guess.
+- Runtime: `pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime`, ComfyUI
+  `d7ccaa84794dd08136aaa27cb9ca005f64444fa9` (v0.47.4), torch 2.9.1+cu128,
+  `comfy-kitchen==0.2.42`, `comfy-aimdo==0.6.0`, `av>=17.1.0`, int8 CLIP.
+  NVFP4 is rejected: it needs Blackwell (sm_100) and the target GPU is Ampere.
+- Nine weight files, 80,323,193,368 raw bytes: two pruned int8 DiTs (split into
+  three OCI-layer-sized parts each), one int8 text encoder (four parts), video
+  and audio VAEs, and four turbo LoRAs. Weights are separate `FROM alpine`
+  images merged into the runtime manifest; nothing is downloaded at runtime.
+- Presets: 20-step base (no LoRA), 8-step turbo LoRA, 4-step turbo LoRA, each
+  for T2V, I2V (first+last frame) and R2V (reference woman). Every 20-step
+  preset is the 1344×768 audio baseline with `res_multistep`/`simple`; the
+  8-step presets keep the proven 544×960 canvas, and every 4-step preset is
+  768×1344 because the FL2V 4-step LoRA is 768p-trained. 24 fps, 124 frames
+  (~5 s).
+- Workflows are API-format JSON only, with an empty prompt, `noise_seed: 0`,
+  `SaveVideo.format` as `{"format": "auto", "codec": {"codec": "auto"}}` and
+  `CreateVideo.audio` wired, so audio is never stripped.
+
+The publish flow never overwrites a tag: build all groups, publish
+`minimax-h3-v1-candidate`, stream and verify its twelve weight layers, then
+delete the candidate version and `merge_minimax_h3.py --promote` the verified
+digest onto `minimax-h3-v1`. The old version becomes untagged and stays
+pullable by digest for rollback. `minimax-h3-v1-candidate` and every group tag
+are deleted afterwards.
+
+- GHCR keeps a deleted tag resolving for as long as the manifest it pointed at
+  is still referenced, so `docker buildx imagetools inspect` cannot prove a
+  temporary tag is gone. Cleanup is confirmed through the package versions API
+  (`cleanup_package_versions.py --require-final` asserts the final state).
+- Recovery without a rebuild: dispatch with `verify_published=true`,
+  `target_tag=minimax-h3-v1-candidate`, and `expected_final_digest` plus
+  `promote_digest` both set to the candidate manifest. The `verify-published`
+  job re-streams and verifies the candidate, and `promote-verified` deletes it,
+  promotes the digest and cleans up.
+- Each group is built and pushed by `push_image.sh` with three attempts,
+  because GHCR sometimes answers the final blob PUT of a multi-gigabyte layer
+  with 400 while the BuildKit cache still holds the layers.
+- Runtime-only change (scripts, workflows, presets) without new weights:
+  dispatch with `runtime_only=true` and `source_digest=<current manifest>`. The
+  build job skips the five weight builds, `regroup_published.py` slices the
+  published image's last twelve layers back into the five group tags (only five
+  small configs are uploaded; layer blobs stay untouched), and the normal
+  candidate → streamed verify → promote → cleanup chain runs unchanged.
+
+Local checks (no GPU, no Docker needed):
+
+```bash
+python3 -m unittest discover -s build/video-gen-2-minimax-h3/tests
+python3 build/video-gen-2-minimax-h3/verify_image.py \
+  --skip-runtime --skip-weights --skip-workspace
+bash -n build/video-gen-2-minimax-h3/boot.sh
+bash -n build/video-gen-2-minimax-h3/start.sh
+```
+
+The CI still runs only CPU/offline checks: GPU generation, VRAM, audio/video
+decode and visual quality remain untested by it.
 
 ## Model Downloads
 

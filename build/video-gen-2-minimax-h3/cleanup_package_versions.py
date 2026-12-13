@@ -4,7 +4,7 @@
 Every delete uses ``github.token`` through ``gh api`` with the user-namespace
 package endpoint ``/users/slaid099/packages/container/video-gen-2/versions``.
 The token is never GHCR_PAT, versions are listed with pagination, and a version
-is deleted only when its complete tag list is exactly one of the five temporary
+is deleted only when its complete tag list is exactly one of the seven temporary
 tags. The final ``minimax-h3-v1`` version and the preserved ``ltx-2.5`` version
 are never deleted, and neither is the package itself. The operation is
 idempotent.
@@ -12,6 +12,10 @@ idempotent.
 The build job runs with ``--require-final`` once ``minimax-h3-v1`` has been
 verified. The ``cleanup_only`` dispatch deliberately omits that flag so it can
 also remove leftovers from a build that failed before publishing the final tag.
+``--only-tag`` deletes one temporary version (the candidate tag) before the
+final tag is promoted, while every other temporary tag is still in use.
+``--check`` deletes nothing: the build job runs it first to prove that
+``github.token`` can read the package at all.
 """
 
 import argparse
@@ -32,6 +36,8 @@ TEMP_TAGS = (
     "minimax-h3-ref2va",
     "minimax-h3-te",
     "minimax-h3-vae",
+    "minimax-h3-loras",
+    "minimax-h3-v1-candidate",
 )
 PAGE_SIZE = 100
 MAX_PAGES = 100
@@ -275,10 +281,17 @@ def delete_exact_tag_version(tag, state, versions):
     return True
 
 
-def assert_final_state(versions, state):
-    """Prove the temporary tags are gone and the preserved images are intact."""
+def assert_final_state(versions, state, allowed_temp=()):
+    """Prove the temporary tags are gone and the preserved images are intact.
+
+    ``allowed_temp`` names temporary tags that this call is not responsible for
+    deleting yet; ``--only-tag`` removes the candidate before promotion while
+    the weight-group tags are still needed.
+    """
     problems = []
     for tag in TEMP_TAGS:
+        if tag in allowed_temp:
+            continue
         remaining = ids_with_tag(versions, tag)
         if remaining:
             problems.append(f"{tag} still present on {remaining}")
@@ -322,6 +335,68 @@ def assert_final_state(versions, state):
         )
 
 
+def check_access():
+    """Prove github.token can read the versions, without deleting anything.
+
+    The build job runs this before spending an hour on downloads: a token that
+    cannot see the package would otherwise only fail in the promote job, after
+    the whole image has been built and verified.
+    """
+    versions = load_versions()
+    state = preconditions(versions, require_final=False)
+    present = [tag for tag in TEMP_TAGS if ids_with_tag(versions, tag)]
+    print(
+        json.dumps(
+            {
+                "package": f"{OWNER}/{PACKAGE}",
+                "checked": True,
+                "final_present": state.final_id is not None,
+                "final_digest": state.final_name,
+                "preserved_digest": state.preserved_name,
+                "temporary_tags_present": present,
+                "versions": len(versions),
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    return present
+
+
+def assert_absent():
+    """Refuse to start when a temporary version still exists.
+
+    A tag is not a reliable existence signal on GHCR: after a promotion the
+    deleted candidate tag keeps resolving for as long as its manifest is the
+    live final manifest. The package versions API is authoritative here, so a
+    ghost tag does not block a rebuild while a real leftover version does.
+    """
+    versions = load_versions()
+    problems = []
+    present = [tag for tag in TEMP_TAGS if ids_with_tag(versions, tag)]
+    if present:
+        problems.append(
+            f"temporary tags are still present: {present}; run the workflow "
+            "with cleanup_only=true first"
+        )
+    if ids_with_tag(versions, "latest"):
+        problems.append(f"{PACKAGE}:latest must stay absent")
+    if problems:
+        raise CleanupError("; ".join(problems))
+    print(
+        json.dumps(
+            {
+                "package": f"{OWNER}/{PACKAGE}",
+                "asserted_absent": True,
+                "temporary_tags_present": [],
+                "versions": len(versions),
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+
+
 def cleanup(require_final=True):
     """Run the guarded, idempotent cleanup and print a machine-readable summary."""
     versions = load_versions()
@@ -363,6 +438,47 @@ def cleanup(require_final=True):
     return deleted
 
 
+def cleanup_tag(tag, require_final=False):
+    """Delete one temporary version while the other tags stay in use.
+
+    The candidate tag is removed before the final tag is promoted, so the final
+    version owns exactly one tag and the merge helper can publish it. The
+    weight-group tags must survive until the promotion has read them.
+    """
+    if tag not in TEMP_TAGS:
+        raise CleanupError(
+            f"refusing to delete {tag}: not one of {list(TEMP_TAGS)}"
+        )
+    versions = load_versions()
+    state = preconditions(versions, require_final=require_final)
+    deleted = []
+    if delete_exact_tag_version(tag, state, versions):
+        deleted.append(tag)
+    versions = load_versions()
+    assert_final_state(
+        versions, state,
+        allowed_temp=[other for other in TEMP_TAGS if other != tag],
+    )
+    print(
+        json.dumps(
+            {
+                "package": f"{OWNER}/{PACKAGE}",
+                "deleted": deleted,
+                "only_tag": tag,
+                "final_present": state.final_id is not None,
+                "final_version_id": state.final_id,
+                "final_digest": state.final_name,
+                "preserved_version_id": state.preserved_id,
+                "preserved_digest": state.preserved_name,
+                "verified": True,
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    return deleted
+
+
 def main():
     """Fail closed with a readable error and a non-zero exit code."""
     parser = argparse.ArgumentParser()
@@ -371,9 +487,39 @@ def main():
         action="store_true",
         help="require the verified minimax-h3-v1 version (build job only)",
     )
+    parser.add_argument(
+        "--only-tag",
+        choices=TEMP_TAGS,
+        default=None,
+        help="delete exactly one temporary version and leave the rest alone",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="only prove github.token can read the versions; delete nothing",
+    )
+    parser.add_argument(
+        "--assert-absent",
+        action="store_true",
+        help="fail unless no version carries a temporary tag and latest is "
+             "absent; deletes nothing",
+    )
     args = parser.parse_args()
     try:
-        cleanup(require_final=args.require_final)
+        if args.assert_absent:
+            if args.only_tag or args.check:
+                raise CleanupError(
+                    "--assert-absent is exclusive with --check and --only-tag"
+                )
+            assert_absent()
+        elif args.check:
+            if args.only_tag:
+                raise CleanupError("--check and --only-tag are exclusive")
+            check_access()
+        elif args.only_tag:
+            cleanup_tag(args.only_tag)
+        else:
+            cleanup(require_final=args.require_final)
     except CleanupError as exc:
         print(f"error: {exc}", file=sys.stderr, flush=True)
         return 1
