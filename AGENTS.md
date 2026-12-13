@@ -156,6 +156,7 @@ slaid099/image-mirror/
 │       ├── merge_minimax_h3.py        # OCI merge, check, promote, re-verify
 │       ├── regroup_published.py       # Rebuild weight groups from a published image
 │       ├── cleanup_package_versions.py
+│       ├── smoke_vast.py              # Cold-start Lite/Full smoke on Vast.ai
 │       ├── push_image.sh              # Build+push one group with a retry
 │       ├── WORKFLOWS.md               # Node contract for users
 │       ├── workflows/api/             # Six shared T2V/I2V API presets
@@ -283,6 +284,44 @@ directories) must fail with `unexpected workflow files`.
 
 The CI still runs only CPU/offline checks: GPU generation, VRAM, audio/video
 decode and visual quality remain untested by it.
+
+### Cold-start smoke on Vast.ai
+
+`smoke_vast.py` tests the production path of one published profile: it rents
+the image pinned by `--digest`, lets the image's own
+`onstart: bash /opt/h3/boot.sh onstart` start ComfyUI, uses an SSH tunnel for
+`/prompt`, `/history`, `/upload/image` and `/view`, decodes the downloaded MP4
+with `/opt/conda/bin/python3` and PyAV on the instance, and destroys the
+instance in `finally`. It never installs packages, fetches weights, runs
+`boot.sh` manually or rewrites the preset beyond prompt, seed, filename and the
+reference image.
+
+```bash
+export VAST_API_KEY=...   # environment only; never pass or commit the key
+python3 build/video-gen-2-minimax-h3/smoke_vast.py \
+  --scenario lite --digest sha256:<manifest digest> \
+  --image ghcr.io/slaid099/video-gen-2:minimax-h3-lite-v1 \
+  --ssh-key ~/.ssh/id_ed25519 --out /tmp/h3-smoke-lite
+```
+
+`lite` removes only the audio branch of `video_minimax_h3_t2v_8.json` and
+requires 124 frames without audio. `full` keeps the audio graph of
+`video_minimax_h3_r2v_8.json`, uploads a generated 544x960 gradient PNG and
+requires 124 frames with audio. The manifest records the image, digest,
+scenario, prompt, seed, prompt/offer/instance ids, frames, audio, SHA-256,
+size, boot time and wall time. The tool refuses a malformed digest, a disk
+below 200 GB, a missing SSH key or API key, a busy tunnel port and any live
+instance labelled `h3-smoke` before creating a new one. Cleanup is confirmed
+through `GET /api/v1/instances/`; a still-visible instance after six attempts
+fails the run and prints its id.
+
+The paid live run belongs to the release issue, never CI. Offline tests mock
+Vast, SSH, HTTP and subprocess:
+
+```bash
+python3 -m unittest discover -s build/video-gen-2-minimax-h3/tests \
+  -p 'test_smoke_vast.py' -v
+```
 
 ## Model Downloads
 

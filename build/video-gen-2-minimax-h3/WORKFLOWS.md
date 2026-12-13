@@ -105,6 +105,51 @@ ComfyUI detached on 8188, waits for it, runs the preflight and returns. It is
 idempotent: when 8188 already answers it only runs the preflight. The plain
 `boot` mode is the foreground entrypoint variant.
 
+## Cold-start smoke on Vast.ai
+
+`smoke_vast.py` reproduces the Content Factory path against a pinned image: it
+rents one Vast.ai instance, waits for SSH and the tunneled ComfyUI, POSTs an
+API graph, downloads the MP4 through `/view`, decodes it fully with PyAV on
+the instance and destroys the instance in `finally`. It never installs
+packages, downloads weights, runs `boot.sh` by hand or edits the graph outside
+the allowed prompt, seed, filename and reference-image substitutions.
+
+```bash
+export VAST_API_KEY=...          # environment only, never a file or the CLI
+python3 build/video-gen-2-minimax-h3/smoke_vast.py \
+  --scenario lite \
+  --digest sha256:<full manifest digest> \
+  --image ghcr.io/slaid099/video-gen-2:minimax-h3-lite-v1 \
+  --ssh-key ~/.ssh/id_ed25519 \
+  --out /tmp/h3-smoke-lite
+```
+
+`lite` runs `video_minimax_h3_t2v_8.json` with the `VAEDecodeAudio` branch and
+`CreateVideo.audio` removed; the result must have exactly 124 frames and no
+audio track. `full` runs `video_minimax_h3_r2v_8.json`, uploads a generated
+544x960 gradient PNG through `/upload/image` and wires its name into
+`LoadImage`; the result must have 124 frames and an audio track. The image
+reference sent to Vast.ai is always `--image@--digest`, so a mutable tag alone
+is never enough.
+
+Artifacts in `--out`: the native MP4, `manifest.json`, `instance.json` (written
+immediately after creation for emergency recovery) and diagnostics such as
+`prompt_error.json`, `history_error.json` or `failure.json`. A busy local
+`--http-port`, a live instance labelled `h3-smoke`, a malformed digest or a
+disk below 200 GB are rejected before a new instance is created. The tool
+destroys the instance on success, generation error, timeout, HTTP error, SSH
+failure and interruption, and confirms its absence through
+`GET /api/v1/instances/`; if it is still visible after six delete attempts the
+run fails and prints the instance id.
+
+The paid run is a separate release step. The offline suite only mocks Vast,
+SSH, HTTP and subprocess:
+
+```bash
+python3 -m unittest discover -s build/video-gen-2-minimax-h3/tests \
+  -p 'test_smoke_vast.py' -v
+```
+
 ## Offline checks
 
 ```bash
