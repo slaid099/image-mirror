@@ -9,6 +9,7 @@ and merge aborts before anything is published.
 """
 
 import argparse
+import copy
 import hashlib
 import importlib.util
 import json
@@ -437,19 +438,46 @@ def promote(registry, args):
     return digest
 
 
+def _expected_config(document, labels, selected):
+    """Return the recomposed config, tolerating a pre-label Full target.
+
+    ``combined()`` stamps the profile label into every recomposition. The
+    already-published Full image predates that label and
+    ``require_matching_label`` accepts it as legacy Full, so the whole-config
+    comparison must not demand a label that image can never carry. Every
+    labelled target and every Lite target is compared exactly.
+    """
+    expected = document["config"]
+    if (
+        selected.name == "full"
+        and labels.get(h3_profile.PROFILE_LABEL) is None
+    ):
+        expected = copy.deepcopy(expected)
+        config = expected.get("config") or {}
+        config_labels = config.get("Labels")
+        if isinstance(config_labels, dict):
+            config_labels.pop(h3_profile.PROFILE_LABEL, None)
+    return expected
+
+
 def _matching_target(registry, args):
     """Return the published manifest and its recomposition after shape checks."""
+    selected = contract(args)
     document = combined(registry, args)
     digest = tag_digest(registry, args.target_tag)
     manifest = registry.manifest(digest)
     config = registry.config(manifest)
     labels = (config.get("config") or {}).get("Labels") or {}
-    h3_profile.require_matching_label(
-        labels.get(h3_profile.PROFILE_LABEL), contract(args)
-    )
+    actual_label = labels.get(h3_profile.PROFILE_LABEL)
+    h3_profile.require_matching_label(actual_label, selected)
+    if actual_label is None and selected.name != "full":
+        raise RuntimeError(
+            f"{args.target_tag} has no {h3_profile.PROFILE_LABEL} label; "
+            "only the pre-label full image may omit it"
+        )
     if manifest.get("layers") != document["layers"]:
         raise RuntimeError(f"{args.target_tag} layers do not match the groups")
-    if config != document["config"]:
+    if config != _expected_config(document, labels, selected):
         raise RuntimeError(
             f"{args.target_tag} config does not match the runtime config"
         )

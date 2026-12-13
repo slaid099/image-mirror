@@ -284,6 +284,20 @@ class WorkflowDocumentTest(unittest.TestCase):
         self.assertTrue(any("audio is not wired" in error
                             for error in self.check(name, document)))
 
+    def test_missing_audio_decoder_is_rejected(self):
+        name = "video_minimax_h3_t2v_20.json"
+        document = self.load(name)
+        audio_id, _decoder = self.node_of(document, "VAEDecodeAudio")
+        del document[audio_id]
+        errors = self.check(name, document)
+        self.assertTrue(
+            any(
+                "expected one VAEDecodeAudio, found 0" in error
+                for error in errors
+            ),
+            errors,
+        )
+
     def test_a_ui_document_is_rejected(self):
         name = "video_minimax_h3_t2v_20.json"
         errors = self.check(name, {"nodes": [], "links": []})
@@ -957,6 +971,33 @@ class VerifyPublishedManifestTest(unittest.TestCase):
         digest = merge_mod.verify_published(registry, args)
         self.assertEqual(digest, args.expected_target_digest)
         self.assertEqual(len(registry.published), 1)
+
+    def test_verify_published_accepts_a_pre_label_full_profile_manifest(self):
+        """A pre-label Full image keeps its recovery path."""
+        registry, args = self.published_registry()
+        manifest = registry.manifest(registry.tags[args.target_tag])
+        config = registry.config(manifest)
+        labels = config["config"]["Labels"]
+        labels.pop(h3_profile.PROFILE_LABEL)
+        # Re-store the pre-label config under its own digest, as a real
+        # manifest published before the profile label existed would.
+        config_bytes = json.dumps(config, sort_keys=True).encode()
+        config_digest = "sha256:" + hashlib.sha256(config_bytes).hexdigest()
+        registry.configs[config_digest] = config
+        registry.blobs.add(config_digest)
+        manifest["config"]["digest"] = config_digest
+        manifest["config"]["size"] = len(config_bytes)
+        registry.put_manifest(args.target_tag, manifest)
+        args.expected_target_digest = registry.tags[args.target_tag]
+        self.assertEqual(
+            merge_mod.verify_published(registry, args),
+            args.expected_target_digest,
+        )
+        args.profile = "lite"
+        with self.assertRaisesRegex(
+            RuntimeError, "only the pre-label full image may omit it"
+        ):
+            merge_mod.verify_published(registry, args)
 
     def test_verify_published_rejects_a_different_digest(self):
         registry, args = self.published_registry()
