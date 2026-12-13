@@ -1722,6 +1722,23 @@ class BuildAssetTest(unittest.TestCase):
         self.assertIn("--provenance=false --sbom=false --push", text)
         subprocess.run(["bash", "-n", str(helper)], check=True)
 
+    def test_cleanup_confirmation_tolerates_ghcr_tag_lag(self):
+        """GHCR keeps a deleted tag resolving briefly; do not fail on it."""
+        _text, sections = self.workflow_sections()
+        for name in ("promote", "promote-verified", "cleanup-only"):
+            steps = self.steps_of(sections[name])
+            users = [
+                script for script in steps.values()
+                if "confirm_absent.sh" in script
+            ]
+            self.assertEqual(len(users), 1, name)
+            self.assertNotIn("still resolves after cleanup", sections[name])
+        helper = BUILD_DIR / "confirm_absent.sh"
+        text = helper.read_text()
+        self.assertIn("attempts=${ATTEMPTS:-24}", text)
+        self.assertIn("still resolves after $attempts checks", text)
+        subprocess.run(["bash", "-n", str(helper)], check=True)
+
     def test_promote_only_path_reruns_the_verification_first(self):
         text, sections = self.workflow_sections()
         self.assertIn("promote_digest:", text[:text.index("permissions:")])

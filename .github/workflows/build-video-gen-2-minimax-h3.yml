@@ -615,19 +615,14 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx imagetools inspect "$FINAL_IMAGE"
-          for reference in \
+          bash build/video-gen-2-minimax-h3/confirm_absent.sh \
             ghcr.io/slaid099/video-gen-2:minimax-h3-runtime \
             ghcr.io/slaid099/video-gen-2:minimax-h3-fl2va \
             ghcr.io/slaid099/video-gen-2:minimax-h3-ref2va \
             ghcr.io/slaid099/video-gen-2:minimax-h3-te \
             ghcr.io/slaid099/video-gen-2:minimax-h3-vae \
             ghcr.io/slaid099/video-gen-2:minimax-h3-loras \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate; do
-            if docker buildx imagetools inspect "$reference" >/dev/null 2>&1; then
-              echo "::error::$reference still resolves after cleanup"
-              exit 1
-            fi
-          done
+            ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate
           if docker buildx imagetools inspect ghcr.io/slaid099/video-gen-2:latest \
             >/dev/null 2>&1; then
             echo "::error::video-gen-2:latest must stay absent"
@@ -972,19 +967,14 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx imagetools inspect "$FINAL_IMAGE"
-          for reference in \
+          bash build/video-gen-2-minimax-h3/confirm_absent.sh \
             ghcr.io/slaid099/video-gen-2:minimax-h3-runtime \
             ghcr.io/slaid099/video-gen-2:minimax-h3-fl2va \
             ghcr.io/slaid099/video-gen-2:minimax-h3-ref2va \
             ghcr.io/slaid099/video-gen-2:minimax-h3-te \
             ghcr.io/slaid099/video-gen-2:minimax-h3-vae \
             ghcr.io/slaid099/video-gen-2:minimax-h3-loras \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate; do
-            if docker buildx imagetools inspect "$reference" >/dev/null 2>&1; then
-              echo "::error::$reference still resolves after cleanup"
-              exit 1
-            fi
-          done
+            ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate
           if docker buildx imagetools inspect ghcr.io/slaid099/video-gen-2:latest \
             >/dev/null 2>&1; then
             echo "::error::video-gen-2:latest must stay absent"
@@ -1062,19 +1052,14 @@ jobs:
       - name: Confirm cleanup state and unrelated tag
         run: |
           set -euo pipefail
-          for reference in \
+          bash build/video-gen-2-minimax-h3/confirm_absent.sh \
             ghcr.io/slaid099/video-gen-2:minimax-h3-runtime \
             ghcr.io/slaid099/video-gen-2:minimax-h3-fl2va \
             ghcr.io/slaid099/video-gen-2:minimax-h3-ref2va \
             ghcr.io/slaid099/video-gen-2:minimax-h3-te \
             ghcr.io/slaid099/video-gen-2:minimax-h3-vae \
             ghcr.io/slaid099/video-gen-2:minimax-h3-loras \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate; do
-            if docker buildx imagetools inspect "$reference" >/dev/null 2>&1; then
-              echo "::error::$reference still resolves after cleanup"
-              exit 1
-            fi
-          done
+            ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate
           if docker buildx imagetools inspect ghcr.io/slaid099/video-gen-2:latest \
             >/dev/null 2>&1; then
             echo "::error::video-gen-2:latest must stay absent"
