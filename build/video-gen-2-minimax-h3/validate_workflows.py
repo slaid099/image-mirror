@@ -6,6 +6,11 @@ names. This helper proves the documents match the node schemas that the image
 actually registered: every class exists, every literal input is a declared
 input, every filename is a selectable option and the SaveVideo dynamic combo
 carries the expected value. Nothing is queued and no GPU is needed.
+
+``--skip-filenames`` drops only the selectable-option check for the model combo
+inputs. CI mounts the streamed weight parts read-only, so ComfyUI lists no
+models until the boot path joins them; the bytes are verified by
+``verify_weights.py`` and the joined names by ``preflight.py``.
 """
 
 import argparse
@@ -22,6 +27,7 @@ DEFAULT_WORKFLOWS = Path(
 )
 SAVE_FORMAT_ROOT = "auto"
 SAVE_FORMAT_CODEC = "auto"
+MODEL_INPUTS = ("unet_name", "clip_name", "vae_name", "lora_name")
 
 
 def fetch_object_info(base_url=COMFY_URL):
@@ -52,7 +58,7 @@ def _options(spec):
     return []
 
 
-def validate_document(document, info, name):
+def validate_document(document, info, name, check_filenames=True):
     """Return the schema mismatches of one workflow document."""
     errors = []
     if not isinstance(document, dict) or not document:
@@ -79,6 +85,8 @@ def validate_document(document, info, name):
                     )
                 continue
             spec = schema.get(key, schema.get(base, []))
+            if not check_filenames and base in MODEL_INPUTS:
+                continue
             options = _options(spec)
             if isinstance(value, str) and options and value not in options:
                 errors.append(
@@ -104,7 +112,8 @@ def validate_document(document, info, name):
     return errors
 
 
-def validate_directory(workflows_dir, info=None, base_url=COMFY_URL):
+def validate_directory(workflows_dir, info=None, base_url=COMFY_URL,
+                       check_filenames=True):
     """Validate every workflow file in a directory."""
     if info is None:
         info = fetch_object_info(base_url)
@@ -118,7 +127,9 @@ def validate_directory(workflows_dir, info=None, base_url=COMFY_URL):
         except json.JSONDecodeError as exc:
             errors.append(f"{path.name}: invalid JSON: {exc}")
             continue
-        errors.extend(validate_document(document, info, path.name))
+        errors.extend(validate_document(
+            document, info, path.name, check_filenames=check_filenames,
+        ))
     return errors
 
 
@@ -127,9 +138,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--workflows", type=Path, default=DEFAULT_WORKFLOWS)
     parser.add_argument("--url", default=COMFY_URL)
+    parser.add_argument(
+        "--skip-filenames",
+        action="store_true",
+        help="skip the model combo options (weight parts are not joined yet)",
+    )
     args = parser.parse_args()
     try:
-        errors = validate_directory(args.workflows, base_url=args.url)
+        errors = validate_directory(
+            args.workflows, base_url=args.url,
+            check_filenames=not args.skip_filenames,
+        )
     except (OSError, urllib.error.HTTPError) as exc:
         print(f"FAIL object_info: {exc}", flush=True)
         return 1

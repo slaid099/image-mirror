@@ -23,6 +23,8 @@ sys.path.insert(0, str(BUILD_DIR))
 
 import cleanup_package_versions as cleanup  # noqa: E402
 import merge_minimax_h3 as merge_mod  # noqa: E402
+import preflight  # noqa: E402
+import validate_workflows  # noqa: E402
 import verify_image  # noqa: E402
 import verify_weights  # noqa: E402
 
@@ -1257,6 +1259,68 @@ class CleanupApiTest(unittest.TestCase):
                 cleanup.api_call("GET", "/versions")
 
 
+class LiveSchemaCheckTest(unittest.TestCase):
+    """The live checks stay strict unless the parts-only mode is asked for."""
+
+    @staticmethod
+    def response(payload):
+        """Return a minimal urlopen response with JSON bytes."""
+        return mock.Mock(read=lambda: json.dumps(payload).encode())
+
+    def urlopen(self, url, timeout=None):
+        """Answer system_stats and every object_info query."""
+        if url.endswith("/system_stats"):
+            return self.response({"system": {"comfyui_version": "0.47.4"}})
+        node = url.rsplit("/", 1)[-1]
+        return self.response({node: {"input": {}}})
+
+    def run_main(self, module, argv):
+        """Run one helper's main with a fake HTTP layer and argv."""
+        with mock.patch.object(
+            module.urllib.request, "urlopen", side_effect=self.urlopen
+        ), mock.patch.object(sys, "argv", ["prog", *argv]):
+            return module.main()
+
+    def test_preflight_requires_models_unless_the_flag_is_set(self):
+        with mock.patch.object(preflight, "check_schema", return_value=[]), \
+                mock.patch.object(
+                    preflight, "check_models", return_value=["model missing"]
+                ):
+            self.assertEqual(self.run_main(preflight, []), 1)
+            self.assertEqual(
+                self.run_main(preflight, ["--skip-models"]), 0
+            )
+
+    def test_model_filename_options_can_be_skipped_for_parts(self):
+        info = {
+            "UNETLoader": {"input": {"required": {
+                "unet_name": [["other.safetensors"]],
+                "weight_dtype": [["default"]],
+            }}},
+            "SaveVideo": {"input": {"required": {
+                "format": [["auto"]],
+            }}},
+        }
+        document = {
+            "1": {"class_type": "UNETLoader", "inputs": {
+                "unet_name": "model.safetensors",
+                "weight_dtype": "default",
+            }},
+            "2": {"class_type": "SaveVideo", "inputs": {
+                "format": "auto",
+                "format.codec": "auto",
+            }},
+        }
+        strict = validate_workflows.validate_document(document, info, "t.json")
+        self.assertTrue(
+            any("is not an option" in error for error in strict), strict
+        )
+        relaxed = validate_workflows.validate_document(
+            document, info, "t.json", check_filenames=False,
+        )
+        self.assertEqual(relaxed, [])
+
+
 class BuildAssetTest(unittest.TestCase):
     """The Dockerfiles, boot script and workflow must keep the hard contracts."""
 
@@ -1599,8 +1663,9 @@ class BuildAssetTest(unittest.TestCase):
             for needle in ("--gpus", "VAEDecodeAudio("):
                 self.assertNotIn(needle, steps[name])
         registration = steps["Offline node registration check"]
-        self.assertIn("/opt/h3/preflight.py", registration)
+        self.assertIn("/opt/h3/preflight.py --skip-models", registration)
         self.assertIn("/opt/h3/validate_workflows.py", registration)
+        self.assertIn("--skip-filenames", registration)
 
     def test_promotion_deletes_the_candidate_then_moves_the_tag(self):
         _text, sections = self.workflow_sections()

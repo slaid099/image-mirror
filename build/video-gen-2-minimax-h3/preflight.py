@@ -4,8 +4,13 @@
 ``boot.sh`` runs this after ComfyUI answers on 8188 and CI runs it against the
 CPU instance. It fails closed when a native node, a model file or the audio
 branch of the workflows is missing. Nothing is generated and no GPU is needed.
+
+``--skip-models`` drops only the loader-option check. CI mounts the streamed
+weight parts read-only, which ComfyUI cannot list as models until the boot path
+joins them; those bytes are verified separately by ``verify_weights.py``.
 """
 
+import argparse
 import json
 import os
 import sys
@@ -125,9 +130,18 @@ def check_schema(info):
 
 def main():
     """Fetch the live schema, run both checks and fail closed."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--url", default=COMFY_URL)
+    parser.add_argument(
+        "--skip-models",
+        action="store_true",
+        help="skip the loader-option check (weight parts are not joined yet)",
+    )
+    args = parser.parse_args()
+    base_url = args.url.rstrip("/")
     try:
         stats = json.loads(
-            urllib.request.urlopen(f"{COMFY_URL}/system_stats", timeout=30).read()
+            urllib.request.urlopen(f"{base_url}/system_stats", timeout=30).read()
         )
     except (OSError, urllib.error.HTTPError) as exc:
         print(f"FAIL system_stats: {exc}", flush=True)
@@ -142,13 +156,15 @@ def main():
     for node in NODE_CHECKS:
         try:
             payload = json.loads(urllib.request.urlopen(
-                f"{COMFY_URL}/object_info/{node}", timeout=60
+                f"{base_url}/object_info/{node}", timeout=60
             ).read())
         except (OSError, urllib.error.HTTPError) as exc:
             print(f"FAIL object_info/{node}: {exc}", flush=True)
             return 1
         info.update(payload)
-    errors = check_schema(info) + check_models(info)
+    errors = check_schema(info)
+    if not args.skip_models:
+        errors = errors + check_models(info)
     if errors:
         for error in errors:
             print(f"FAIL {error}", flush=True)
