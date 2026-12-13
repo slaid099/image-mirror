@@ -9,19 +9,21 @@ ComfyUI's `/prompt` endpoint unchanged.
 
 | File | Mode | Steps | LoRA | Canvas | Frames |
 |---|---|---:|---|---|---|
-| `video_minimax_h3_t2v_20.json` | text to video | 20 | none | 544x960 | 124 |
+| `video_minimax_h3_t2v_20.json` | text to video | 20 | none | 1344x768 | 124 |
 | `video_minimax_h3_t2v_8.json` | text to video | 8 | fl2v 8-step | 544x960 | 124 |
 | `video_minimax_h3_t2v_4.json` | text to video | 4 | fl2v 4-step 768p | 768x1344 | 124 |
-| `video_minimax_h3_i2v_20.json` | first + last frame | 20 | none | 544x960 | 124 |
+| `video_minimax_h3_i2v_20.json` | first + last frame | 20 | none | 1344x768 | 124 |
 | `video_minimax_h3_i2v_8.json` | first + last frame | 8 | fl2v 8-step | 544x960 | 124 |
 | `video_minimax_h3_i2v_4.json` | first + last frame | 4 | fl2v 4-step 768p | 768x1344 | 124 |
-| `video_minimax_h3_r2v_20.json` | reference image | 20 | none | 544x960 | 124 |
+| `video_minimax_h3_r2v_20.json` | reference image | 20 | none | 1344x768 | 124 |
 | `video_minimax_h3_r2v_8.json` | reference image | 8 | ref2v 8-step 768p | 544x960 | 124 |
 | `video_minimax_h3_r2v_4.json` | reference image | 4 | ref2v 4-step v0.1 | 768x1344 | 124 |
 
-The 4-step FL2V LoRA is trained for 768p, so `t2v_4` and `i2v_4` use a canvas
-whose short edge is 768. The 8-step presets keep the proven 544x960 canvas.
-All presets run at 24 fps and keep the H3 audio track.
+The 20-step presets are the 1344x768 audio baseline: `res_multistep` with the
+`simple` scheduler, 20 steps, native audio. The 8-step presets keep the proven
+544x960 dating canvas. The 4-step FL2V LoRA is trained for 768p, so `t2v_4`
+and `i2v_4` use a canvas whose short edge is 768. All presets run at 24 fps and
+keep the H3 audio track.
 
 ## Node contract
 

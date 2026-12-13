@@ -24,6 +24,7 @@ sys.path.insert(0, str(BUILD_DIR))
 import cleanup_package_versions as cleanup  # noqa: E402
 import merge_minimax_h3 as merge_mod  # noqa: E402
 import preflight  # noqa: E402
+import regroup_published  # noqa: E402
 import validate_workflows  # noqa: E402
 import verify_image  # noqa: E402
 import verify_weights  # noqa: E402
@@ -283,6 +284,29 @@ class WorkflowDocumentTest(unittest.TestCase):
         lora["inputs"]["lora_name"] = verify_image.LORA_FL2V_8
         self.assertTrue(any("LoRA" in error
                             for error in self.check(name, document)))
+
+    def test_preset_canvases_follow_the_audit_contract(self):
+        """20-step is the 1344x768 audio baseline; 8-step keeps 544x960."""
+        expected = {}
+        for mode in ("t2v", "i2v", "r2v"):
+            expected[f"video_minimax_h3_{mode}_20.json"] = (1344, 768)
+            expected[f"video_minimax_h3_{mode}_8.json"] = (544, 960)
+            expected[f"video_minimax_h3_{mode}_4.json"] = (768, 1344)
+        found = {}
+        for name in expected:
+            document = self.load(name)
+            h3 = [
+                node
+                for node in document.values()
+                if node["class_type"] in (
+                    "MiniMaxH3ImageToVideo", "MiniMaxH3ReferenceToVideo",
+                )
+            ]
+            self.assertEqual(len(h3), 1, name)
+            found[name] = (
+                h3[0]["inputs"]["width"], h3[0]["inputs"]["height"],
+            )
+        self.assertEqual(found, expected)
 
     def test_the_base_preset_must_not_load_a_lora(self):
         name = "video_minimax_h3_t2v_20.json"
@@ -969,6 +993,101 @@ def version(version_id, name, tags):
         "name": name,
         "metadata": {"container": {"tags": tags}},
     }
+
+
+class RegroupPublishedTest(unittest.TestCase):
+    """A runtime-only rebuild must reuse the published weight bytes exactly."""
+
+    def published_image(self):
+        """Publish one merged fake with 21 runtime and 12 weight layers."""
+        registry = FakeRegistry()
+        args = merge_args()
+        registry.add_image(
+            args.runtime_tag, (512_345_678,) * 20, base_size=5
+        )
+        registry.add_image(args.fl2va_tag, FL2VA_LAYERS)
+        registry.add_image(args.ref2va_tag, FL2VA_LAYERS)
+        registry.add_image(args.te_tag, TE_LAYERS)
+        registry.add_image(args.vae_tag, VAE_LAYERS)
+        registry.add_image(args.loras_tag, LORA_LAYERS)
+        for field, tag in (
+            ("runtime", args.runtime_tag),
+            ("fl2va", args.fl2va_tag),
+            ("ref2va", args.ref2va_tag),
+            ("te", args.te_tag),
+            ("vae", args.vae_tag),
+            ("loras", args.loras_tag),
+        ):
+            setattr(args, f"{field}_digest", registry.tags[tag])
+        merge_mod.merge_minimax(registry, args)
+        args.expected_target_digest = registry.tags[args.target_tag]
+        # Cleanup deletes the temporary group tags after promotion; the merged
+        # image keeps referencing their layer blobs.
+        for spec in merge_mod.group_specs():
+            registry.tags.pop(spec.tag, None)
+        return registry, args
+
+    def merged_document(self, registry, args, group_digests):
+        """Recompose the merged document from explicit group digests."""
+        for field, digest in group_digests.items():
+            setattr(args, f"{field}_digest", digest)
+        return merge_mod.combined(registry, args)
+
+    def test_regroup_reuses_the_published_weight_layers_exactly(self):
+        registry, args = self.published_image()
+        source = args.expected_target_digest
+        source_manifest = registry.manifest(source)
+        source_config = registry.config(source_manifest)
+        groups = regroup_published.publish_groups(registry, source)
+        self.assertEqual(
+            sorted(groups), sorted(spec.key for spec in merge_mod.group_specs())
+        )
+        for spec in merge_mod.group_specs():
+            self.assertEqual(registry.tags[spec.tag], groups[spec.key])
+        document = self.merged_document(registry, args, groups)
+        self.assertEqual(len(document["layers"]), 33)
+        self.assertEqual(
+            document["layers"][-12:], source_manifest["layers"][-12:]
+        )
+        self.assertEqual(
+            document["config"]["rootfs"]["diff_ids"][-12:],
+            source_config["rootfs"]["diff_ids"][-12:],
+        )
+        self.assertEqual(
+            merge_mod.compose_manifest(document)[2],
+            merge_mod.compose_manifest(document)[2],
+        )
+
+    def test_regroup_publishes_only_configs_not_layer_blobs(self):
+        registry, args = self.published_image()
+        before = len(registry.uploads)
+        regroup_published.publish_groups(registry, args.expected_target_digest)
+        self.assertEqual(len(registry.uploads) - before, 5)
+
+    def test_regroup_refuses_an_unexpected_layer_count(self):
+        registry, args = fake_registry()
+        merge_mod.merge_minimax(registry, args)
+        document = registry.manifest(registry.tags[args.target_tag])
+        document["layers"] = document["layers"][:-1]
+        with self.assertRaisesRegex(RuntimeError, "layers"):
+            regroup_published.group_slices(
+                document, registry.config(document)
+            )
+
+    def test_regroup_refuses_to_overwrite_a_group_tag(self):
+        registry, args = self.published_image()
+        registry.tags[merge_mod.group_specs()[0].tag] = sha("taken")
+        with self.assertRaisesRegex(RuntimeError, "already exists"):
+            regroup_published.publish_groups(
+                registry, args.expected_target_digest
+            )
+
+    def test_group_document_rejects_mismatched_slices(self):
+        _spec = merge_mod.group_specs()[0]
+        with self.assertRaisesRegex(RuntimeError, "expected"):
+            regroup_published.group_document(
+                _spec, [], [], [],
+            )
 
 
 class CleanupGuardTest(unittest.TestCase):
@@ -1740,6 +1859,32 @@ class BuildAssetTest(unittest.TestCase):
         for name in ("promote", "promote-verified", "cleanup-only"):
             self.assertNotIn("still resolves", sections[name])
             self.assertNotIn("confirm_absent.sh", sections[name])
+
+    def test_runtime_only_reuses_the_published_weight_groups(self):
+        """A preset fix must not rebuild 80 GB of unchanged weights."""
+        text, sections = self.workflow_sections()
+        inputs = text[:text.index("permissions:")]
+        self.assertIn("runtime_only:", inputs)
+        self.assertIn("source_digest:", inputs)
+        validation = sections["validate-inputs"]
+        self.assertIn("runtime_only is exclusive", validation)
+        self.assertIn("runtime_only needs source_digest", validation)
+        build = self.steps_of(sections["build"])
+        for name in (
+            "Build and push fl2va weights",
+            "Build and push ref2va weights",
+            "Build and push text encoder weights",
+            "Build and push VAE weights",
+            "Build and push turbo LoRAs",
+        ):
+            self.assertIn("!inputs.runtime_only", build[name])
+        self.assertNotIn("runtime_only", build["Build and push runtime"])
+        regroup = build["Rebuild weight groups from the published image"]
+        self.assertIn("inputs.runtime_only", regroup)
+        self.assertIn("regroup_published.py", regroup)
+        self.assertIn("--source-tag minimax-h3-v1", regroup)
+        self.assertIn("--source-digest", regroup)
+        self.assertNotIn("docker build", regroup)
 
     def test_promote_only_path_reruns_the_verification_first(self):
         text, sections = self.workflow_sections()

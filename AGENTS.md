@@ -153,6 +153,7 @@ slaid099/image-mirror/
 │       ├── verify_image.py            # Static composition + workflow contract
 │       ├── verify_published.py        # Stream published weight layers
 │       ├── merge_minimax_h3.py        # OCI merge, check, promote, re-verify
+│       ├── regroup_published.py       # Rebuild weight groups from a published image
 │       ├── cleanup_package_versions.py
 │       ├── push_image.sh              # Build+push one group with a retry
 │       ├── WORKFLOWS.md               # Node contract for users
@@ -188,9 +189,11 @@ is untagged and stays pullable by digest for rollback.
   and audio VAEs, and four turbo LoRAs. Weights are separate `FROM alpine`
   images merged into the runtime manifest; nothing is downloaded at runtime.
 - Presets: 20-step base (no LoRA), 8-step turbo LoRA, 4-step turbo LoRA, each
-  for T2V, I2V (first+last frame) and R2V (reference woman). 20/8-step canvas
-  is 544×960; every 4-step preset is 768×1344 because the FL2V 4-step LoRA is
-  768p-trained. 24 fps, 124 frames (~5 s).
+  for T2V, I2V (first+last frame) and R2V (reference woman). Every 20-step
+  preset is the 1344×768 audio baseline with `res_multistep`/`simple`; the
+  8-step presets keep the proven 544×960 canvas, and every 4-step preset is
+  768×1344 because the FL2V 4-step LoRA is 768p-trained. 24 fps, 124 frames
+  (~5 s).
 - Workflows are API-format JSON only, with an empty prompt, `noise_seed: 0`,
   `SaveVideo.format` as `{"format": "auto", "codec": {"codec": "auto"}}` and
   `CreateVideo.audio` wired, so audio is never stripped.
@@ -214,6 +217,12 @@ are deleted afterwards.
 - Each group is built and pushed by `push_image.sh` with three attempts,
   because GHCR sometimes answers the final blob PUT of a multi-gigabyte layer
   with 400 while the BuildKit cache still holds the layers.
+- Runtime-only change (scripts, workflows, presets) without new weights:
+  dispatch with `runtime_only=true` and `source_digest=<current manifest>`. The
+  build job skips the five weight builds, `regroup_published.py` slices the
+  published image's last twelve layers back into the five group tags (only five
+  small configs are uploaded; layer blobs stay untouched), and the normal
+  candidate → streamed verify → promote → cleanup chain runs unchanged.
 
 Local checks (no GPU, no Docker needed):
 

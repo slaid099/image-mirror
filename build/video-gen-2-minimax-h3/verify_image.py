@@ -75,14 +75,14 @@ ALLOWED_NODES = BASE_NODES | {
     "LoraLoaderModelOnly",
 }
 
-# The 20-step base preset runs without a LoRA. The 8-step and 4-step presets
-# each own a dedicated turbo LoRA; the 4-step FL2V LoRA is trained for 768p, so
-# the 4-step canvas uses 768 as its short edge. The proven 8-step canvas stays
-# 544x960, which is the resolution used with the 768p ref2v LoRA in production.
+# The 20-step base preset runs without a LoRA on the 1344x768 audio
+# baseline. The 8-step presets keep the proven 544x960 dating canvas, and the
+# 4-step presets own dedicated turbo LoRAs trained for 768p, so their canvas
+# uses 768 as the short edge.
 WORKFLOWS = {
     "video_minimax_h3_t2v_20.json": {
         "mode": "t2v", "steps": 20, "lora": None,
-        "width": 544, "height": 960, "length": 124,
+        "width": 1344, "height": 768, "length": 124,
         "prefix": "video/MiniMax_H3_T2V_20",
     },
     "video_minimax_h3_t2v_8.json": {
@@ -97,7 +97,7 @@ WORKFLOWS = {
     },
     "video_minimax_h3_i2v_20.json": {
         "mode": "i2v", "steps": 20, "lora": None,
-        "width": 544, "height": 960, "length": 124,
+        "width": 1344, "height": 768, "length": 124,
         "prefix": "video/MiniMax_H3_I2V_20",
     },
     "video_minimax_h3_i2v_8.json": {
@@ -112,7 +112,7 @@ WORKFLOWS = {
     },
     "video_minimax_h3_r2v_20.json": {
         "mode": "r2v", "steps": 20, "lora": None,
-        "width": 544, "height": 960, "length": 124,
+        "width": 1344, "height": 768, "length": 124,
         "prefix": "video/MiniMax_H3_R2V_20",
     },
     "video_minimax_h3_r2v_8.json": {

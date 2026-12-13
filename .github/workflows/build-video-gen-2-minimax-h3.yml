@@ -23,6 +23,14 @@ on:
         description: Promote this verified candidate digest (requires verify_published and target_tag=minimax-h3-v1-candidate)
         type: string
         default: ""
+      runtime_only:
+        description: Rebuild the runtime only and rebuild the weight groups from a published image
+        type: boolean
+        default: false
+      source_digest:
+        description: Published digest whose weight layers are reused (runtime_only)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -66,6 +74,29 @@ jobs:
             echo "::error::expected_final_digest must be sha256:<64 lowercase hex>"
             exit 1
           fi
+
+      - name: Validate the runtime-only request
+        if: ${{ inputs.runtime_only }}
+        env:
+          SOURCE_DIGEST: ${{ inputs.source_digest }}
+          VERIFY_PUBLISHED: ${{ inputs.verify_published }}
+          CLEANUP_ONLY: ${{ inputs.cleanup_only }}
+        run: |
+          set -euo pipefail
+          if [ "$VERIFY_PUBLISHED" = "true" ] || [ "$CLEANUP_ONLY" = "true" ]; then
+            echo "::error::runtime_only is exclusive with verify_published and cleanup_only"
+            exit 1
+          fi
+          if ! [[ "$SOURCE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::runtime_only needs source_digest=sha256:<64 lowercase hex>"
+            exit 1
+          fi
+
+      - name: Refuse a source digest without runtime_only
+        if: ${{ !inputs.runtime_only && inputs.source_digest != '' }}
+        run: |
+          echo "::error::source_digest is only used together with runtime_only=true"
+          exit 1
 
       - name: Validate the promote request
         if: ${{ inputs.promote_digest != '' }}
@@ -233,6 +264,7 @@ jobs:
           docker buildx imagetools inspect "$RUNTIME_IMAGE"
 
       - name: Build and push fl2va weights
+        if: ${{ !inputs.runtime_only }}
         run: |
           set -euo pipefail
           bash build/video-gen-2-minimax-h3/push_image.sh \
@@ -241,6 +273,7 @@ jobs:
           docker buildx imagetools inspect "$FL2VA_IMAGE"
 
       - name: Build and push ref2va weights
+        if: ${{ !inputs.runtime_only }}
         run: |
           set -euo pipefail
           bash build/video-gen-2-minimax-h3/push_image.sh \
@@ -249,6 +282,7 @@ jobs:
           docker buildx imagetools inspect "$REF2VA_IMAGE"
 
       - name: Build and push text encoder weights
+        if: ${{ !inputs.runtime_only }}
         run: |
           set -euo pipefail
           bash build/video-gen-2-minimax-h3/push_image.sh \
@@ -257,6 +291,7 @@ jobs:
           docker buildx imagetools inspect "$TE_IMAGE"
 
       - name: Build and push VAE weights
+        if: ${{ !inputs.runtime_only }}
         run: |
           set -euo pipefail
           bash build/video-gen-2-minimax-h3/push_image.sh \
@@ -265,12 +300,25 @@ jobs:
           docker buildx imagetools inspect "$VAE_IMAGE"
 
       - name: Build and push turbo LoRAs
+        if: ${{ !inputs.runtime_only }}
         run: |
           set -euo pipefail
           bash build/video-gen-2-minimax-h3/push_image.sh \
             "$LORAS_IMAGE" build/video-gen-2-minimax-h3/Dockerfile.loras
           docker buildx prune -af
           docker buildx imagetools inspect "$LORAS_IMAGE"
+
+      - name: Rebuild weight groups from the published image
+        if: ${{ inputs.runtime_only }}
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+          SOURCE_DIGEST: ${{ inputs.source_digest }}
+        run: |
+          set -euo pipefail
+          python3 build/video-gen-2-minimax-h3/regroup_published.py \
+            --repository slaid099/video-gen-2 \
+            --source-tag minimax-h3-v1 \
+            --source-digest "$SOURCE_DIGEST" | tee /tmp/minimax-h3-regroup.json
 
       - name: Resolve group digests
         id: digests
@@ -363,6 +411,7 @@ jobs:
             echo ""
             echo "- Final image built and published as \`minimax-h3-v1-candidate\` only."
             echo "- \`minimax-h3-v1\` was not touched."
+            echo "- runtime_only: ${{ inputs.runtime_only }} (weight groups rebuilt from ${{ inputs.source_digest }})"
             echo "- The candidate is verified by streaming its weight layers in the next job."
             echo "- CPU and offline validation only."
             echo "- GPU end-to-end generation, VRAM, audio/video decode and quality were not tested."
