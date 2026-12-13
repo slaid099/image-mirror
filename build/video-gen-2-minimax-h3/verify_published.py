@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Stream and verify the published MiniMax H3 weight layers without a full pull.
 
-The final image is far larger than a standard runner can pull (the weight bytes
-alone are 80,323,193,368). This helper reads only the registry manifest and its
-last twelve (weight) layer blobs, decompresses each layer as a stream, writes
-the exact weight files to a workspace directory and verifies:
+The final image is far larger than a standard runner can pull (Full alone
+carries 80,323,193,368 raw weight bytes). This helper reads only the registry
+manifest and its last weight layers (Full: twelve, Lite: nine), decompresses
+each layer as a stream, writes the exact weight files to a workspace directory
+and verifies:
 
 * the compressed layer digest and byte count from the manifest descriptor;
 * the uncompressed layer digest from the config's ``diff_ids``;
@@ -14,6 +15,12 @@ the exact weight files to a workspace directory and verifies:
 Only one compressed layer is in flight at a time and no compressed blob is
 stored on disk. The extracted directory is what the runtime image mounts at
 ``/workspace/ComfyUI/models`` for the offline checks.
+
+The profile comes from ``--profile`` (default ``full``) and is reconciled with
+the ``dev.slaid098.minimax-h3.profile`` label of the published config. An image
+of the other profile fails on the label, and a pre-label Full image that is
+requested as Lite fails on its layer count, so a cross-profile verification can
+never pass by accident.
 """
 
 import argparse
@@ -31,12 +38,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+import h3_profile
 import merge_minimax_h3 as merge_mod
 import verify_weights
 
 CHUNK_SIZE = 8 * 1024 * 1024
-EXPECTED_TOTAL_LAYERS = 33
-EXPECTED_WEIGHT_LAYERS = 12
+# Backward-compatible Full aliases; every function uses the selected profile.
+EXPECTED_TOTAL_LAYERS = h3_profile.PROFILES["full"].total_layers
+EXPECTED_WEIGHT_LAYERS = h3_profile.PROFILES["full"].weight_layers
 MODEL_PREFIX = "workspace/ComfyUI/models/"
 
 
@@ -102,6 +111,13 @@ def expected_files(expected=None):
 def required_bytes(expected=None):
     """Return the exact extracted size of every weight file."""
     return sum(entry.size for entry in expected_files(expected).values())
+
+
+def profile_contract(profile=None):
+    """Return the selected profile contract, defaulting to full."""
+    if isinstance(profile, h3_profile.Profile):
+        return profile
+    return h3_profile.resolve_profile(profile, require_marker=False)
 
 
 def check_disk_space(directory, expected=None):
@@ -266,10 +282,13 @@ def verify_layer(stream, descriptor, diff_id, sink, label="weight layer"):
 
 def verify_weight_layers(
     layers, diff_ids, open_blob, directory, expected=None,
-    weight_layers=EXPECTED_WEIGHT_LAYERS,
+    weight_layers=None, profile=None,
 ):
     """Stream every weight layer and verify the whole published contract."""
-    pinned = sum(spec.layers for spec in merge_mod.group_specs())
+    contract = profile_contract(profile)
+    if weight_layers is None:
+        weight_layers = contract.weight_layers
+    pinned = sum(spec.layers for spec in merge_mod.group_specs(contract))
     if pinned != weight_layers:
         raise VerificationError(
             f"merge metadata defines {pinned} weight layers, "
@@ -280,6 +299,8 @@ def verify_weight_layers(
             f"expected {weight_layers} weight layers, got "
             f"{len(layers)} layers and {len(diff_ids)} diff_ids"
         )
+    if expected is None:
+        expected = contract.weights
     sink = WeightSink(directory, expected)
     for index, (descriptor, diff_id) in enumerate(zip(layers, diff_ids)):
         with open_blob(descriptor["digest"]) as stream:
@@ -287,8 +308,11 @@ def verify_weight_layers(
     return sink.finish()
 
 
-def load_published(registry, target_tag, expected_digest=""):
-    """Resolve the published tag and enforce the exact final shape."""
+def load_published(
+    registry, target_tag, expected_digest="", profile=None,
+):
+    """Resolve the published tag and enforce the selected profile's shape."""
+    contract = profile_contract(profile)
     digest = merge_mod.tag_digest(registry, target_tag)
     if expected_digest:
         merge_mod.require_digest(expected_digest, "expected-final")
@@ -298,12 +322,21 @@ def load_published(registry, target_tag, expected_digest=""):
             )
     manifest = registry.manifest(digest)
     layers = manifest.get("layers")
-    if not isinstance(layers, list) or len(layers) != EXPECTED_TOTAL_LAYERS:
+    expected_layers = contract.total_layers
+    if not isinstance(layers, list) or len(layers) != expected_layers:
         count = len(layers) if isinstance(layers, list) else "no"
         raise VerificationError(
-            f"{target_tag}: {count} layers, expected {EXPECTED_TOTAL_LAYERS}"
+            f"{target_tag}: {count} layers, expected {expected_layers} "
+            f"for {contract.name}"
         )
     config = registry.config(manifest)
+    labels = (config.get("config") or {}).get("Labels") or {}
+    try:
+        h3_profile.require_matching_label(
+            labels.get(h3_profile.PROFILE_LABEL), contract
+        )
+    except h3_profile.ProfileError as exc:
+        raise VerificationError(str(exc)) from exc
     diff_ids = config.get("rootfs", {}).get("diff_ids")
     if not isinstance(diff_ids, list) or len(diff_ids) != len(layers):
         raise VerificationError(
@@ -313,8 +346,8 @@ def load_published(registry, target_tag, expected_digest=""):
         merge_mod.check_layer_descriptor(layer, f"final[{index}]")
     return Published(
         digest=digest,
-        layers=layers[-EXPECTED_WEIGHT_LAYERS:],
-        diff_ids=diff_ids[-EXPECTED_WEIGHT_LAYERS:],
+        layers=layers[-contract.weight_layers:],
+        diff_ids=diff_ids[-contract.weight_layers:],
         total_layers=len(layers),
     )
 
@@ -354,12 +387,24 @@ def main():
     """Read the published manifest read-only and stream its weight layers."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--repository", default="slaid099/video-gen-2")
-    parser.add_argument("--target-tag", default="minimax-h3-v1")
+    parser.add_argument(
+        "--profile", default=None,
+        help="image profile to verify (default: full)",
+    )
+    parser.add_argument(
+        "--target-tag", default=None,
+        help="published tag (default: the profile's final tag)",
+    )
     parser.add_argument("--expected-digest", default="")
     parser.add_argument("--weights-dir", type=Path, required=True)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     try:
+        contract = h3_profile.resolve_profile(
+            args.profile, require_marker=False
+        )
+        if args.target_tag is None:
+            args.target_tag = contract.final_tag
         password = os.environ.get("GHCR_PAT")
         if not password:
             raise VerificationError(
@@ -369,26 +414,31 @@ def main():
             "ghcr.io", args.repository, "slaid099", password
         )
         published = load_published(
-            registry, args.target_tag, args.expected_digest
+            registry, args.target_tag, args.expected_digest, contract
         )
         if args.weights_dir.exists() and any(args.weights_dir.iterdir()):
             raise VerificationError(
                 f"{args.weights_dir} is not empty; refusing to mix weight sets"
             )
         args.weights_dir.mkdir(parents=True, exist_ok=True)
-        needed = check_disk_space(args.weights_dir)
+        needed = check_disk_space(
+            args.weights_dir, expected=contract.weights
+        )
         report = verify_weight_layers(
             published.layers,
             published.diff_ids,
             lambda digest: blob_stream(registry, digest),
             args.weights_dir,
+            expected=contract.weights,
+            profile=contract,
         )
-    except RuntimeError as exc:
+    except (h3_profile.ProfileError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr, flush=True)
         return 1
     summary = {
         **report,
         "repository": f"ghcr.io/{args.repository}",
+        "profile": contract.name,
         "target_tag": args.target_tag,
         "target_digest": published.digest,
         "layers": published.total_layers,

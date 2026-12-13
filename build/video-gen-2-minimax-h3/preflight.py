@@ -3,7 +3,13 @@
 
 ``boot.sh`` runs this after ComfyUI answers on 8188 and CI runs it against the
 CPU instance. It fails closed when a native node, a model file or the audio
-branch of the workflows is missing. Nothing is generated and no GPU is needed.
+branch of the selected profile is missing. Nothing is generated and no GPU is
+needed.
+
+The model and node sets come from ``h3_profile.py``. Lite does not require the
+R2V config or its native reference class, because it bakes neither the three
+ref2va parts nor the two ref2v LoRAs; the shared ComfyUI runtime may still
+register ``MiniMaxH3ReferenceToVideo`` and that is not an error.
 
 ``--skip-models`` drops only the loader-option check. CI mounts the streamed
 weight parts read-only, which ComfyUI cannot list as models until the boot path
@@ -13,39 +19,58 @@ joins them; those bytes are verified separately by ``verify_weights.py``.
 import argparse
 import json
 import os
-import sys
 import urllib.error
 import urllib.request
 
+import h3_profile
+
 COMFY_URL = os.environ.get("COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
 
-MODEL_CHECKS = (
-    ("UNETLoader", "unet_name",
-     "minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
-    ("UNETLoader", "unet_name",
-     "minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
-    ("CLIPLoader", "clip_name",
-     "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
-    ("VAELoader", "vae_name",
-     "minimax_h3_video_vae_int8_convrot.safetensors"),
-    ("VAELoader", "vae_name",
-     "minimax_h3_audio_vae_fp32.safetensors"),
-    ("LoraLoaderModelOnly", "lora_name",
-     "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"),
-    ("LoraLoaderModelOnly", "lora_name",
-     "minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"),
-    ("LoraLoaderModelOnly", "lora_name",
-     "minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors"),
-    ("LoraLoaderModelOnly", "lora_name",
-     "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"),
+MODEL_INPUTS = {
+    "diffusion_models": ("UNETLoader", "unet_name"),
+    "text_encoders": ("CLIPLoader", "clip_name"),
+    "vae": ("VAELoader", "vae_name"),
+    "loras": ("LoraLoaderModelOnly", "lora_name"),
+}
+
+BASE_NODE_CHECKS = (
+    "UNETLoader", "CLIPLoader", "VAELoader", "LoraLoaderModelOnly",
+    "MiniMaxH3ImageToVideo", "BasicGuider", "KSamplerSelect", "BasicScheduler",
+    "RandomNoise", "SamplerCustomAdvanced", "VAEDecode", "VAEDecodeAudio",
+    "CreateVideo", "SaveVideo",
 )
 
-NODE_CHECKS = (
-    "UNETLoader", "CLIPLoader", "VAELoader", "LoraLoaderModelOnly",
-    "MiniMaxH3ImageToVideo", "MiniMaxH3ReferenceToVideo", "BasicGuider",
-    "KSamplerSelect", "BasicScheduler", "RandomNoise", "SamplerCustomAdvanced",
-    "VAEDecode", "VAEDecodeAudio", "CreateVideo", "SaveVideo",
-)
+
+def model_checks(contract=None):
+    """Return the loader/field/filename checks of the selected profile."""
+    contract = contract or h3_profile.profile()
+    checks = []
+    for relative in contract.weights:
+        directory, filename = relative.split("/", 1)
+        node, field = MODEL_INPUTS[directory]
+        checks.append((node, field, filename))
+    return tuple(checks)
+
+
+def node_checks(contract=None):
+    """Return the native nodes the selected profile's workflows need."""
+    contract = contract or h3_profile.profile()
+    nodes = list(BASE_NODE_CHECKS)
+    if "r2v" in {rules["mode"] for rules in _profile_rules(contract)}:
+        nodes.append("MiniMaxH3ReferenceToVideo")
+    return tuple(nodes)
+
+
+def _profile_rules(contract):
+    """Yield the workflow rules of one profile."""
+    return (
+        h3_profile.WORKFLOW_RULES[name] for name in contract.workflows
+    )
+
+
+# Backward-compatible full defaults.
+MODEL_CHECKS = model_checks()
+NODE_CHECKS = node_checks()
 
 
 def _inputs(node_info):
@@ -68,10 +93,12 @@ def _options(spec):
     return [value for value in values or [] if isinstance(value, str)]
 
 
-def check_models(info):
+def check_models(info, contract=None, checks=None):
     """Return every pinned model that a loader does not offer."""
+    contract = contract or h3_profile.profile()
+    checks = model_checks(contract) if checks is None else checks
     errors = []
-    for node, field, filename in MODEL_CHECKS:
+    for node, field, filename in checks:
         if node not in info:
             errors.append(f"{node}: node is not registered")
             continue
@@ -84,10 +111,12 @@ def check_models(info):
     return errors
 
 
-def check_schema(info):
+def check_schema(info, contract=None, nodes=None):
     """Return every missing native node or audio/format contract."""
+    contract = contract or h3_profile.profile()
+    nodes = node_checks(contract) if nodes is None else nodes
     errors = []
-    for node in NODE_CHECKS:
+    for node in nodes:
         if node not in info:
             errors.append(f"{node}: node is not registered")
     if "CLIPLoader" in info:
@@ -99,7 +128,10 @@ def check_schema(info):
         for field in ("prompt", "first_frame", "last_frame"):
             if field not in inputs:
                 errors.append(f"MiniMaxH3ImageToVideo: input {field} is missing")
-    if "MiniMaxH3ReferenceToVideo" in info:
+    if (
+        "MiniMaxH3ReferenceToVideo" in info
+        and contract.name == "full"
+    ):
         inputs = _inputs(info["MiniMaxH3ReferenceToVideo"])
         if "prompt" not in inputs:
             errors.append("MiniMaxH3ReferenceToVideo: input prompt is missing")
@@ -133,11 +165,34 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default=COMFY_URL)
     parser.add_argument(
+        "--profile", default=None,
+        help="image profile to preflight (default: baked marker, then full)",
+    )
+    parser.add_argument(
+        "--profile-marker", default=str(h3_profile.PROFILE_MARKER),
+        help="baked profile marker written by the runtime Dockerfile",
+    )
+    parser.add_argument(
+        "--require-marker",
+        action="store_true",
+        help="fail when the baked profile marker is missing (boot path)",
+    )
+    parser.add_argument(
         "--skip-models",
         action="store_true",
         help="skip the loader-option check (weight parts are not joined yet)",
     )
     args = parser.parse_args()
+    try:
+        contract = h3_profile.resolve_profile(
+            args.profile,
+            marker_path=args.profile_marker,
+            require_marker=True if args.require_marker else None,
+        )
+    except h3_profile.ProfileError as exc:
+        print(f"FAIL {exc}", flush=True)
+        return 1
+    print(f"profile: {contract.name}", flush=True)
     base_url = args.url.rstrip("/")
     try:
         stats = json.loads(
@@ -152,8 +207,9 @@ def main():
         f"{system.get('os', '?')}, python {system.get('python_version', '?')}",
         flush=True,
     )
+    nodes = node_checks(contract)
     info = {}
-    for node in NODE_CHECKS:
+    for node in nodes:
         try:
             payload = json.loads(urllib.request.urlopen(
                 f"{base_url}/object_info/{node}", timeout=60
@@ -162,14 +218,17 @@ def main():
             print(f"FAIL object_info/{node}: {exc}", flush=True)
             return 1
         info.update(payload)
-    errors = check_schema(info)
+    errors = check_schema(info, contract, nodes)
     if not args.skip_models:
-        errors = errors + check_models(info)
+        errors = errors + check_models(info, contract)
     if errors:
         for error in errors:
             print(f"FAIL {error}", flush=True)
         return 1
-    print("All MiniMax H3 nodes and model files are available.", flush=True)
+    print(
+        f"All MiniMax H3 {contract.name} nodes and model files are available.",
+        flush=True,
+    )
     return 0
 
 

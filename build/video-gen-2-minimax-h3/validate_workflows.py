@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Validate the nine API workflows against the live ComfyUI object schema.
+"""Validate the selected profile's API workflows against the live ComfyUI schema.
 
 Static checks in ``verify_image.py`` prove the graph shape and the pinned file
 names. This helper proves the documents match the node schemas that the image
 actually registered: every class exists, every literal input is a declared
 input, every filename is a selectable option and the SaveVideo dynamic combo
 carries the expected value. Nothing is queued and no GPU is needed.
+
+The expected file set comes from ``h3_profile.py``: Full has nine workflows
+(three R2V), Lite has six (T2V and I2V only). The default is Full, and an extra
+or missing file fails rather than being silently validated.
 
 ``--skip-filenames`` drops only the selectable-option check for the model combo
 inputs. CI mounts the streamed weight parts read-only, so ComfyUI lists no
@@ -20,6 +24,8 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+import h3_profile
 
 COMFY_URL = os.environ.get("COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
 DEFAULT_WORKFLOWS = Path(
@@ -134,9 +140,13 @@ def validate_directory(workflows_dir, info=None, base_url=COMFY_URL,
 
 
 def main():
-    """Validate the image workflows and fail closed on any mismatch."""
+    """Validate the profile's image workflows and fail closed on any mismatch."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--workflows", type=Path, default=DEFAULT_WORKFLOWS)
+    parser.add_argument(
+        "--profile", default=None,
+        help="image profile whose workflows are validated (default: full)",
+    )
     parser.add_argument("--url", default=COMFY_URL)
     parser.add_argument(
         "--skip-filenames",
@@ -144,6 +154,24 @@ def main():
         help="skip the model combo options (weight parts are not joined yet)",
     )
     args = parser.parse_args()
+    try:
+        contract = h3_profile.resolve_profile(
+            args.profile, require_marker=False
+        )
+    except h3_profile.ProfileError as exc:
+        print(f"FAIL {exc}", flush=True)
+        return 1
+    paths = sorted(args.workflows.glob("*.json"))
+    found = {path.name for path in paths}
+    expected = set(contract.workflows)
+    if found != expected:
+        missing = sorted(expected - found)
+        extra = sorted(found - expected)
+        if missing:
+            print(f"FAIL missing workflows: {missing}", flush=True)
+        if extra:
+            print(f"FAIL unexpected workflows: {extra}", flush=True)
+        return 1
     try:
         errors = validate_directory(
             args.workflows, base_url=args.url,
@@ -156,8 +184,11 @@ def main():
         for error in errors:
             print(f"FAIL {error}", flush=True)
         return 1
-    count = len(list(args.workflows.glob("*.json")))
-    print(f"{count} API workflows match the live node schema.", flush=True)
+    print(
+        f"{len(paths)} {contract.name} API workflows match the live node "
+        "schema.",
+        flush=True,
+    )
     return 0
 
 

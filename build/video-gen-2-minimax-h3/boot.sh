@@ -15,6 +15,7 @@ set -uo pipefail
 
 PYTHON=/opt/conda/bin/python3
 H3_HOME=/opt/h3
+H3_PROFILE_FILE=/opt/h3/profile
 COMFYUI=/workspace/ComfyUI
 PORT=8188
 LOG_DIR=/var/log/h3
@@ -22,6 +23,28 @@ LOG="$LOG_DIR/comfyui.log"
 
 log() {
     printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+}
+
+resolve_profile() {
+    # The baked marker is the contract; never default to full when it is
+    # missing or unknown, and never trust a conflicting runtime env.
+    if [ ! -r "$H3_PROFILE_FILE" ]; then
+        log "fatal: missing profile marker $H3_PROFILE_FILE"
+        return 1
+    fi
+    local profile
+    profile="$(tr -d '[:space:]' < "$H3_PROFILE_FILE")"
+    case "$profile" in
+        full|lite) ;;
+        *)
+            log "fatal: unknown profile marker '$profile' in $H3_PROFILE_FILE"
+            return 1
+            ;;
+    esac
+    H3_PROFILE="$profile"
+    export H3_PROFILE
+    log "profile: $H3_PROFILE"
+    return 0
 }
 
 forward_env() {
@@ -60,8 +83,9 @@ prepare_ssh() {
 }
 
 join_weights() {
-    log "joining and verifying baked MiniMax H3 weights"
-    if ! "$PYTHON" "$H3_HOME/verify_weights.py" --join-parts; then
+    log "joining and verifying baked MiniMax H3 $H3_PROFILE weights"
+    if ! "$PYTHON" "$H3_HOME/verify_weights.py" --join-parts \
+        --profile "$H3_PROFILE" --require-marker; then
         log "fatal: the baked weight join failed; ComfyUI is not started"
         return 1
     fi
@@ -107,7 +131,8 @@ wait_ready() {
 }
 
 run_preflight() {
-    if "$PYTHON" "$H3_HOME/preflight.py"; then
+    if "$PYTHON" "$H3_HOME/preflight.py" \
+        --profile "$H3_PROFILE" --require-marker; then
         log "preflight passed"
         return 0
     fi
@@ -117,21 +142,28 @@ run_preflight() {
 
 boot_prepare() {
     forward_env
+    resolve_profile || return 1
     prepare_ssh
     join_weights
 }
 
 case "${1:-boot}" in
     verify)
-        log "verifying baked MiniMax H3 video weights"
-        "$PYTHON" "$H3_HOME/verify_weights.py" --allow-parts || exit 1
-        "$PYTHON" "$H3_HOME/verify_image.py" || exit 1
-        log "baked image verification passed"
+        forward_env
+        resolve_profile || exit 1
+        log "verifying baked MiniMax H3 $H3_PROFILE video weights"
+        "$PYTHON" "$H3_HOME/verify_weights.py" --allow-parts \
+            --profile "$H3_PROFILE" --require-marker || exit 1
+        "$PYTHON" "$H3_HOME/verify_image.py" \
+            --profile "$H3_PROFILE" --require-marker || exit 1
+        log "baked $H3_PROFILE image verification passed"
         exit 0
         ;;
     preflight)
         forward_env
-        exec "$PYTHON" "$H3_HOME/preflight.py"
+        resolve_profile || exit 1
+        exec "$PYTHON" "$H3_HOME/preflight.py" \
+            --profile "$H3_PROFILE" --require-marker
         ;;
     onstart)
         boot_prepare || exit 1

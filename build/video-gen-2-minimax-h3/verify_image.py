@@ -2,10 +2,11 @@
 """Static, offline checks for the MiniMax H3 video runtime image.
 
 This runs inside the built image (``/start.sh verify``) and can also be pointed
-at a checkout with ``--skip-runtime``. It validates the nine API-format
-workflows, the nine model files, the boot path and the absence of baked
-prompts, seeds, scenes and input images. It never starts ComfyUI and never
-touches a GPU.
+at a checkout with ``--skip-runtime``. It validates the selected profile's
+API-format workflows and weight layout, the boot path and the absence of baked
+prompts, seeds, scenes and input images. The profile comes from ``--profile``,
+the baked ``/opt/h3/profile`` marker and, when supplied, the image label; a
+contradiction fails closed. It never starts ComfyUI and never touches a GPU.
 """
 
 import argparse
@@ -15,55 +16,35 @@ import os
 import subprocess
 from pathlib import Path
 
+import h3_profile
 import verify_weights
 
-WEIGHT_FILES = {
-    "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors.part00":
-        8_589_934_592,
-    "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors.part01":
-        8_589_934_592,
-    "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors.part02":
-        3_790_510_432,
-    "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors.part00":
-        8_589_934_592,
-    "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors.part01":
-        8_589_934_592,
-    "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors.part02":
-        3_790_510_432,
-    "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part00":
-        8_589_934_592,
-    "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part01":
-        8_589_934_592,
-    "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part02":
-        8_589_934_592,
-    "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors.part03":
-        1_371_538_376,
-    "vae/minimax_h3_video_vae_int8_convrot.safetensors": 2_811_065_184,
-    "vae/minimax_h3_audio_vae_fp32.safetensors": 605_254_808,
-    "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors":
-        1_956_193_000,
-    "loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors":
-        1_956_192_992,
-    "loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors":
-        1_956_193_000,
-    "loras/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors":
-        1_956_193_000,
+# A repository checkout keeps the six common presets and the three R2V
+# presets in separate source directories. The Dockerfile copies the selected
+# set into one /opt/h3/workflows directory inside the image.
+BUILD_DIR = Path(__file__).resolve().parent
+REPO_WORKFLOW_SOURCES = {
+    "full": (
+        BUILD_DIR / "workflows" / "api",
+        BUILD_DIR / "workflows" / "api-r2v",
+    ),
+    "lite": (BUILD_DIR / "workflows" / "api",),
 }
-TOTAL_WEIGHT_BYTES = 80_323_193_368
 
-FL2VA = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
-REF2VA = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
-TEXT_ENCODER = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
-VIDEO_VAE = "minimax_h3_video_vae_int8_convrot.safetensors"
-AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
-LORA_FL2V_8 = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"
-LORA_FL2V_4 = (
-    "minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"
-)
-LORA_REF2V_8 = (
-    "minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors"
-)
-LORA_REF2V_4 = "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"
+FL2VA = h3_profile.FL2VA
+REF2VA = h3_profile.REF2VA
+TEXT_ENCODER = h3_profile.TEXT_ENCODER
+VIDEO_VAE = h3_profile.VIDEO_VAE
+AUDIO_VAE = h3_profile.AUDIO_VAE
+LORA_FL2V_8 = h3_profile.LORA_FL2V_8
+LORA_FL2V_4 = h3_profile.LORA_FL2V_4
+LORA_REF2V_8 = h3_profile.LORA_REF2V_8
+LORA_REF2V_4 = h3_profile.LORA_REF2V_4
+
+# The complete rule set; the selected profile decides which files must exist.
+WORKFLOWS = h3_profile.WORKFLOW_RULES
+# Backward-compatible aliases for the full layout.
+WEIGHT_FILES = h3_profile.PROFILES["full"].weight_files
 
 BASE_NODES = {
     "UNETLoader", "CLIPLoader", "VAELoader", "BasicGuider", "KSamplerSelect",
@@ -73,58 +54,6 @@ BASE_NODES = {
 ALLOWED_NODES = BASE_NODES | {
     "MiniMaxH3ImageToVideo", "MiniMaxH3ReferenceToVideo", "LoadImage",
     "LoraLoaderModelOnly",
-}
-
-# The 20-step base preset runs without a LoRA on the 1344x768 audio
-# baseline. The 8-step presets keep the proven 544x960 dating canvas, and the
-# 4-step presets own dedicated turbo LoRAs trained for 768p, so their canvas
-# uses 768 as the short edge.
-WORKFLOWS = {
-    "video_minimax_h3_t2v_20.json": {
-        "mode": "t2v", "steps": 20, "lora": None,
-        "width": 1344, "height": 768, "length": 124,
-        "prefix": "video/MiniMax_H3_T2V_20",
-    },
-    "video_minimax_h3_t2v_8.json": {
-        "mode": "t2v", "steps": 8, "lora": LORA_FL2V_8,
-        "width": 544, "height": 960, "length": 124,
-        "prefix": "video/MiniMax_H3_T2V_8",
-    },
-    "video_minimax_h3_t2v_4.json": {
-        "mode": "t2v", "steps": 4, "lora": LORA_FL2V_4,
-        "width": 768, "height": 1344, "length": 124,
-        "prefix": "video/MiniMax_H3_T2V_4",
-    },
-    "video_minimax_h3_i2v_20.json": {
-        "mode": "i2v", "steps": 20, "lora": None,
-        "width": 1344, "height": 768, "length": 124,
-        "prefix": "video/MiniMax_H3_I2V_20",
-    },
-    "video_minimax_h3_i2v_8.json": {
-        "mode": "i2v", "steps": 8, "lora": LORA_FL2V_8,
-        "width": 544, "height": 960, "length": 124,
-        "prefix": "video/MiniMax_H3_I2V_8",
-    },
-    "video_minimax_h3_i2v_4.json": {
-        "mode": "i2v", "steps": 4, "lora": LORA_FL2V_4,
-        "width": 768, "height": 1344, "length": 124,
-        "prefix": "video/MiniMax_H3_I2V_4",
-    },
-    "video_minimax_h3_r2v_20.json": {
-        "mode": "r2v", "steps": 20, "lora": None,
-        "width": 1344, "height": 768, "length": 124,
-        "prefix": "video/MiniMax_H3_R2V_20",
-    },
-    "video_minimax_h3_r2v_8.json": {
-        "mode": "r2v", "steps": 8, "lora": LORA_REF2V_8,
-        "width": 544, "height": 960, "length": 124,
-        "prefix": "video/MiniMax_H3_R2V_8",
-    },
-    "video_minimax_h3_r2v_4.json": {
-        "mode": "r2v", "steps": 4, "lora": LORA_REF2V_4,
-        "width": 768, "height": 1344, "length": 124,
-        "prefix": "video/MiniMax_H3_R2V_4",
-    },
 }
 
 # SaveVideo's ``format`` is a dynamic combo. In an API prompt the selected
@@ -537,17 +466,36 @@ def check_workflow_document(document, name, rules):
     return errors
 
 
-def check_workflows(workflows_dir):
-    """Check the nine API workflow files and return the collected errors."""
+def check_workflow_sources(workflows_dirs, contract=None):
+    """Check exactly the selected profile's API workflow files.
+
+    A profile can keep its workflows in more than one source directory: the
+    six common T2V/I2V presets live in ``workflows/api`` and the three R2V
+    presets in ``workflows/api-r2v``. The selected profile still has to own
+    the exact file set, so a directory with extra R2V files fails a Lite
+    check and a missing R2V directory fails a Full check.
+    """
+    contract = contract or h3_profile.profile()
     errors = []
-    if not workflows_dir.is_dir():
-        return [f"missing workflows directory {workflows_dir}"]
-    found = {path.name for path in workflows_dir.glob("*.json")}
-    if found != set(WORKFLOWS):
-        errors.append(f"workflow files are {sorted(found)}")
-    for name, rules in WORKFLOWS.items():
-        path = workflows_dir / name
-        if not path.is_file():
+    sources = [Path(directory) for directory in workflows_dirs]
+    found = {}
+    for directory in sources:
+        if not directory.is_dir():
+            errors.append(f"missing workflows directory {directory}")
+            continue
+        for path in directory.glob("*.json"):
+            found[path.name] = path
+    expected = set(contract.workflows)
+    if set(found) != expected:
+        missing = sorted(expected - set(found))
+        extra = sorted(set(found) - expected)
+        if missing:
+            errors.append(f"missing workflow files: {missing}")
+        if extra:
+            errors.append(f"unexpected workflow files: {extra}")
+    for name in contract.workflows:
+        path = found.get(name)
+        if path is None:
             errors.append(f"missing workflow {name}")
             continue
         try:
@@ -555,8 +503,13 @@ def check_workflows(workflows_dir):
         except json.JSONDecodeError as exc:
             errors.append(f"{name}: invalid JSON: {exc}")
             continue
-        errors.extend(check_workflow_document(document, name, rules))
+        errors.extend(check_workflow_document(document, name, WORKFLOWS[name]))
     return errors
+
+
+def check_workflows(workflows_dir, contract=None):
+    """Check exactly the selected profile's API workflow files in one directory."""
+    return check_workflow_sources([workflows_dir], contract)
 
 
 def _is_weight_file(path):
@@ -571,8 +524,16 @@ def _is_weight_file(path):
     return Path(name.split(".part", 1)[0]).suffix.lower() in WEIGHT_SUFFIXES
 
 
-def check_weight_layout(models_dir, expected=WEIGHT_FILES):
-    """Check that exactly the pinned part files are baked, at exact sizes."""
+def check_weight_layout(models_dir, contract=None, expected=None, weights=None):
+    """Check that exactly the selected profile's part files are baked.
+
+    ``expected`` is the file-name/size map and ``weights`` the model contract
+    used for the full-versus-parts shape. Both default to the profile, while
+    tests may pass tiny stand-ins.
+    """
+    contract = contract or h3_profile.profile()
+    expected = dict(contract.weight_files if expected is None else expected)
+    weights = contract.weights if weights is None else weights
     if not models_dir.is_dir():
         return [f"missing models directory {models_dir}"]
     found = {
@@ -594,9 +555,10 @@ def check_weight_layout(models_dir, expected=WEIGHT_FILES):
                     f"size: {name}: {found[name]} != {expected[name]}"
                 )
     total = sum(found.values())
-    if total != TOTAL_WEIGHT_BYTES:
-        errors.append(f"weight bytes: {total} != {TOTAL_WEIGHT_BYTES}")
-    for relative, (_size, _sha, part_sizes) in verify_weights.EXPECTED.items():
+    expected_total = sum(expected.values())
+    if total != expected_total:
+        errors.append(f"weight bytes: {total} != {expected_total}")
+    for relative, (_size, _sha, part_sizes) in weights.items():
         path = models_dir / relative
         parts, problems = verify_weights.split_parts(path)
         errors.extend(problems)
@@ -613,7 +575,7 @@ def check_weight_layout(models_dir, expected=WEIGHT_FILES):
     return errors
 
 
-def check_workspace(workspace, comfyui=None, workflows_dir=None):
+def check_workspace(workspace, comfyui=None, workflows_dir=None, contract=None):
     """Check for baked prompts, scenes, seeds or input images."""
     errors = []
     comfyui = comfyui or workspace / "ComfyUI"
@@ -646,7 +608,7 @@ def check_workspace(workspace, comfyui=None, workflows_dir=None):
             if (directory / name).exists():
                 errors.append(f"baked {name} in {directory}")
     if workflows_dir is not None:
-        errors.extend(check_workflows(workflows_dir))
+        errors.extend(check_workflows(workflows_dir, contract))
     return errors
 
 
@@ -662,6 +624,9 @@ BOOT_REQUIRED = (
     "verify_weights.py",
     "--allow-parts",
     "--join-parts",
+    "--profile",
+    "--require-marker",
+    "/opt/h3/profile",
     "/opt/conda/bin/python3",
     "ssh-keygen -A",
     "sshd",
@@ -715,9 +680,27 @@ def check_docs(docs_path):
     ]
 
 
-def check_runtime(comfyui, workspace, root=Path("/")):
-    """Check the pinned runtime, offline environment and boot path."""
-    errors = []
+def check_profile_marker(root, contract):
+    """Prove the baked marker names the selected profile."""
+    marker = root / "opt/h3/profile"
+    if not marker.is_file():
+        return [f"missing profile marker {marker}"]
+    try:
+        baked = h3_profile.read_marker(marker)
+    except h3_profile.ProfileError as exc:
+        return [str(exc)]
+    if baked != contract.name:
+        return [
+            f"profile marker {marker} says {baked!r}, expected "
+            f"{contract.name!r}"
+        ]
+    return []
+
+
+def check_runtime(comfyui, workspace, root=Path("/"), contract=None):
+    """Check the pinned runtime, offline environment, marker and boot path."""
+    contract = contract or h3_profile.profile()
+    errors = list(check_profile_marker(root, contract))
     for key in (
         "HF_HUB_OFFLINE",
         "TRANSFORMERS_OFFLINE",
@@ -786,6 +769,7 @@ def check_runtime(comfyui, workspace, root=Path("/")):
     for helper in (
         "opt/h3/preflight.py", "opt/h3/validate_workflows.py",
         "opt/h3/verify_weights.py", "opt/h3/verify_image.py",
+        "opt/h3/h3_profile.py",
     ):
         if not (root / helper).is_file():
             errors.append(f"missing /{helper}")
@@ -794,7 +778,7 @@ def check_runtime(comfyui, workspace, root=Path("/")):
     if not workflows_dir.is_dir():
         errors.append(f"missing {workflows_dir}")
     else:
-        errors.extend(check_workflows(workflows_dir))
+        errors.extend(check_workflows(workflows_dir, contract))
 
     sshd_config = root / "etc/ssh/sshd_config"
     if sshd_config.is_file():
@@ -833,8 +817,25 @@ def main():
         default=Path(os.environ.get("COMFYUI_PATH", "/workspace/ComfyUI")),
     )
     parser.add_argument(
-        "--workflows", type=Path,
-        default=Path(os.environ.get("H3_WORKFLOWS", "/opt/h3/workflows")),
+        "--workflows", type=Path, default=None,
+        help="workflow source directory (default: H3_WORKFLOWS, or the "
+             "repository split sources with --skip-runtime)",
+    )
+    parser.add_argument(
+        "--profile", default=None,
+        help="image profile to verify (default: baked marker, then full)",
+    )
+    parser.add_argument(
+        "--profile-marker", type=Path, default=h3_profile.PROFILE_MARKER,
+        help="baked profile marker written by the runtime Dockerfile",
+    )
+    parser.add_argument(
+        "--label-profile", default=None,
+        help="profile read from the image label; a mismatch fails closed",
+    )
+    parser.add_argument(
+        "--require-marker", action="store_true",
+        help="fail when the baked profile marker is missing (boot path)",
     )
     parser.add_argument(
         "--skip-weights", action="store_true",
@@ -849,22 +850,50 @@ def main():
         help="skip the workspace layout (local workflow schema check)",
     )
     args = parser.parse_args()
+    try:
+        contract = h3_profile.resolve_profile(
+            args.profile,
+            marker_path=args.profile_marker,
+            require_marker=True if args.require_marker else None,
+        )
+        if args.label_profile:
+            contract = h3_profile.require_matching_label(
+                args.label_profile, contract
+            )
+    except h3_profile.ProfileError as exc:
+        print(f"FAIL {exc}", flush=True)
+        return 1
+    print(f"profile: {contract.name}", flush=True)
+    baked_workflows = Path(
+        os.environ.get("H3_WORKFLOWS", "/opt/h3/workflows")
+    )
+    if args.workflows is not None:
+        sources = [args.workflows]
+    elif args.skip_runtime and not baked_workflows.is_dir():
+        sources = list(REPO_WORKFLOW_SOURCES[contract.name])
+    else:
+        sources = [baked_workflows]
     errors = []
     if not args.skip_workspace:
         errors.extend(check_workspace(
-            args.workspace, args.comfyui, args.workflows
+            args.workspace, args.comfyui, None, contract
         ))
-    elif args.workflows.is_dir():
-        errors.extend(check_workflows(args.workflows))
+        errors.extend(check_workflow_sources(sources, contract))
+    elif any(source.is_dir() for source in sources):
+        errors.extend(check_workflow_sources(sources, contract))
     if not args.skip_weights:
-        errors.extend(check_weight_layout(args.comfyui / "models"))
+        errors.extend(check_weight_layout(args.comfyui / "models", contract))
     if not args.skip_runtime:
-        errors.extend(check_runtime(args.comfyui, args.workspace))
+        errors.extend(check_runtime(
+            args.comfyui, args.workspace, contract=contract
+        ))
     if errors:
         for error in errors:
             print(f"FAIL {error}", flush=True)
         return 1
-    print("MiniMax H3 image composition verified.", flush=True)
+    print(
+        f"MiniMax H3 {contract.name} image composition verified.", flush=True
+    )
     return 0
 
 

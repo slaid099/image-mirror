@@ -1,8 +1,15 @@
-name: Build video-gen-2:minimax-h3-v1
+name: Build video-gen-2:minimax-h3
 
 on:
   workflow_dispatch:
     inputs:
+      profile:
+        description: Image profile - full (T2V/I2V/R2V) or lite (T2V/I2V)
+        type: choice
+        options:
+          - full
+          - lite
+        default: full
       cleanup_only:
         description: Delete leftover temporary minimax-h3 package versions only
         type: boolean
@@ -16,11 +23,11 @@ on:
         type: string
         default: ""
       target_tag:
-        description: Published tag for verify_published
+        description: Published tag for verify_published (empty = the profile's final tag)
         type: string
-        default: minimax-h3-v1
+        default: ""
       promote_digest:
-        description: Promote this verified candidate digest (requires verify_published and target_tag=minimax-h3-v1-candidate)
+        description: Promote this verified candidate digest (requires verify_published and target_tag=<profile> candidate)
         type: string
         default: ""
       runtime_only:
@@ -36,18 +43,27 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-video-gen-2-minimax-h3
+  group: build-video-gen-2-minimax-h3-${{ inputs.profile || 'full' }}
   cancel-in-progress: false
 
 env:
-  FINAL_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-v1
-  CANDIDATE_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate
-  RUNTIME_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-runtime
-  FL2VA_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-fl2va
-  REF2VA_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-ref2va
-  TE_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-te
-  VAE_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-vae
-  LORAS_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-loras
+  PROFILE: ${{ inputs.profile || 'full' }}
+  FINAL_TAG: ${{ inputs.profile == 'lite' && 'minimax-h3-lite-v1' || 'minimax-h3-v1' }}
+  CANDIDATE_TAG: ${{ inputs.profile == 'lite' && 'minimax-h3-lite-v1-candidate' || 'minimax-h3-v1-candidate' }}
+  RUNTIME_TAG: ${{ inputs.profile == 'lite' && 'minimax-h3-lite-runtime' || 'minimax-h3-runtime' }}
+  FL2VA_TAG: ${{ inputs.profile == 'lite' && 'minimax-h3-lite-fl2va' || 'minimax-h3-fl2va' }}
+  REF2VA_TAG: ${{ inputs.profile == 'lite' && 'minimax-h3-lite-ref2va' || 'minimax-h3-ref2va' }}
+  TE_TAG: ${{ inputs.profile == 'lite' && 'minimax-h3-lite-te' || 'minimax-h3-te' }}
+  VAE_TAG: ${{ inputs.profile == 'lite' && 'minimax-h3-lite-vae' || 'minimax-h3-vae' }}
+  LORAS_TAG: ${{ inputs.profile == 'lite' && 'minimax-h3-lite-loras' || 'minimax-h3-loras' }}
+  FINAL_IMAGE: ghcr.io/slaid099/video-gen-2:${{ inputs.profile == 'lite' && 'minimax-h3-lite-v1' || 'minimax-h3-v1' }}
+  CANDIDATE_IMAGE: ghcr.io/slaid099/video-gen-2:${{ inputs.profile == 'lite' && 'minimax-h3-lite-v1-candidate' || 'minimax-h3-v1-candidate' }}
+  RUNTIME_IMAGE: ghcr.io/slaid099/video-gen-2:${{ inputs.profile == 'lite' && 'minimax-h3-lite-runtime' || 'minimax-h3-runtime' }}
+  FL2VA_IMAGE: ghcr.io/slaid099/video-gen-2:${{ inputs.profile == 'lite' && 'minimax-h3-lite-fl2va' || 'minimax-h3-fl2va' }}
+  REF2VA_IMAGE: ghcr.io/slaid099/video-gen-2:${{ inputs.profile == 'lite' && 'minimax-h3-lite-ref2va' || 'minimax-h3-ref2va' }}
+  TE_IMAGE: ghcr.io/slaid099/video-gen-2:${{ inputs.profile == 'lite' && 'minimax-h3-lite-te' || 'minimax-h3-te' }}
+  VAE_IMAGE: ghcr.io/slaid099/video-gen-2:${{ inputs.profile == 'lite' && 'minimax-h3-lite-vae' || 'minimax-h3-vae' }}
+  LORAS_IMAGE: ghcr.io/slaid099/video-gen-2:${{ inputs.profile == 'lite' && 'minimax-h3-lite-loras' || 'minimax-h3-loras' }}
   LTX_IMAGE: ghcr.io/slaid099/video-gen-2:ltx-2.5
 
 jobs:
@@ -106,6 +122,7 @@ jobs:
           EXPECTED_FINAL_DIGEST: ${{ inputs.expected_final_digest }}
           VERIFY_PUBLISHED: ${{ inputs.verify_published }}
           CLEANUP_ONLY: ${{ inputs.cleanup_only }}
+          EXPECTED_CANDIDATE_TAG: ${{ inputs.profile == 'lite' && 'minimax-h3-lite-v1-candidate' || 'minimax-h3-v1-candidate' }}
         run: |
           set -euo pipefail
           if [ "$VERIFY_PUBLISHED" != "true" ]; then
@@ -116,8 +133,8 @@ jobs:
             echo "::error::promote_digest and cleanup_only are mutually exclusive"
             exit 1
           fi
-          if [ "$TARGET_TAG" != "minimax-h3-v1-candidate" ]; then
-            echo "::error::promote_digest needs target_tag=minimax-h3-v1-candidate"
+          if [ "$TARGET_TAG" != "$EXPECTED_CANDIDATE_TAG" ]; then
+            echo "::error::promote_digest needs target_tag=$EXPECTED_CANDIDATE_TAG"
             exit 1
           fi
           if [ "$EXPECTED_FINAL_DIGEST" != "$PROMOTE_DIGEST" ]; then
@@ -167,6 +184,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --profile "$PROFILE" \
             --check | tee /tmp/minimax-h3-access.json
 
   build:
@@ -226,6 +244,7 @@ jobs:
           # The package versions API is authoritative: a real leftover version
           # fails here, a ghost does not.
           python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --profile "$PROFILE" \
             --assert-absent
 
       - name: Snapshot unrelated tag digest
@@ -245,7 +264,8 @@ jobs:
         run: |
           set -euo pipefail
           bash build/video-gen-2-minimax-h3/push_image.sh \
-            "$RUNTIME_IMAGE" build/video-gen-2-minimax-h3/Dockerfile
+            "$RUNTIME_IMAGE" build/video-gen-2-minimax-h3/Dockerfile \
+            "$PROFILE"
           docker buildx prune -af
           docker buildx imagetools inspect "$RUNTIME_IMAGE"
 
@@ -259,11 +279,12 @@ jobs:
           docker buildx imagetools inspect "$FL2VA_IMAGE"
 
       - name: Build and push ref2va weights
-        if: ${{ !inputs.runtime_only }}
+        if: ${{ !inputs.runtime_only && inputs.profile != 'lite' }}
         run: |
           set -euo pipefail
           bash build/video-gen-2-minimax-h3/push_image.sh \
-            "$REF2VA_IMAGE" build/video-gen-2-minimax-h3/Dockerfile.ref2va
+            "$REF2VA_IMAGE" build/video-gen-2-minimax-h3/Dockerfile.ref2va \
+            "$PROFILE"
           docker buildx prune -af
           docker buildx imagetools inspect "$REF2VA_IMAGE"
 
@@ -290,7 +311,8 @@ jobs:
         run: |
           set -euo pipefail
           bash build/video-gen-2-minimax-h3/push_image.sh \
-            "$LORAS_IMAGE" build/video-gen-2-minimax-h3/Dockerfile.loras
+            "$LORAS_IMAGE" build/video-gen-2-minimax-h3/Dockerfile.loras \
+            "$PROFILE"
           docker buildx prune -af
           docker buildx imagetools inspect "$LORAS_IMAGE"
 
@@ -303,20 +325,25 @@ jobs:
           set -euo pipefail
           python3 build/video-gen-2-minimax-h3/regroup_published.py \
             --repository slaid099/video-gen-2 \
-            --source-tag minimax-h3-v1 \
+            --profile "$PROFILE" \
+            --source-tag "$FINAL_TAG" \
             --source-digest "$SOURCE_DIGEST" | tee /tmp/minimax-h3-regroup.json
 
       - name: Resolve group digests
         id: digests
         run: |
           set -euo pipefail
-          for pair in \
-            "runtime=$RUNTIME_IMAGE" \
-            "fl2va=$FL2VA_IMAGE" \
-            "ref2va=$REF2VA_IMAGE" \
-            "te=$TE_IMAGE" \
-            "vae=$VAE_IMAGE" \
-            "loras=$LORAS_IMAGE"; do
+          pairs=(
+            "runtime=$RUNTIME_IMAGE"
+            "fl2va=$FL2VA_IMAGE"
+            "te=$TE_IMAGE"
+            "vae=$VAE_IMAGE"
+            "loras=$LORAS_IMAGE"
+          )
+          if [ "$PROFILE" = "full" ]; then
+            pairs+=("ref2va=$REF2VA_IMAGE")
+          fi
+          for pair in "${pairs[@]}"; do
             name="${pair%%=*}"
             reference="${pair#*=}"
             digest="$(docker buildx imagetools inspect \
@@ -333,44 +360,44 @@ jobs:
         env:
           GHCR_PAT: ${{ secrets.GHCR_PAT }}
         run: |
+          set -euo pipefail
+          args=(
+            --repository slaid099/video-gen-2
+            --profile "$PROFILE"
+            --runtime-digest "${{ steps.digests.outputs.runtime }}"
+            --fl2va-digest "${{ steps.digests.outputs.fl2va }}"
+            --te-digest "${{ steps.digests.outputs.te }}"
+            --vae-digest "${{ steps.digests.outputs.vae }}"
+            --loras-digest "${{ steps.digests.outputs.loras }}"
+            --target-tag "$CANDIDATE_TAG"
+          )
+          if [ "$PROFILE" = "full" ]; then
+            args+=(--ref2va-digest "${{ steps.digests.outputs.ref2va }}")
+          fi
           python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
-            --repository slaid099/video-gen-2 \
-            --runtime-tag minimax-h3-runtime \
-            --runtime-digest "${{ steps.digests.outputs.runtime }}" \
-            --fl2va-tag minimax-h3-fl2va \
-            --fl2va-digest "${{ steps.digests.outputs.fl2va }}" \
-            --ref2va-tag minimax-h3-ref2va \
-            --ref2va-digest "${{ steps.digests.outputs.ref2va }}" \
-            --te-tag minimax-h3-te \
-            --te-digest "${{ steps.digests.outputs.te }}" \
-            --vae-tag minimax-h3-vae \
-            --vae-digest "${{ steps.digests.outputs.vae }}" \
-            --loras-tag minimax-h3-loras \
-            --loras-digest "${{ steps.digests.outputs.loras }}" \
-            --target-tag minimax-h3-v1-candidate \
-            --check-only
+            "${args[@]}" --check-only
 
       - name: Merge candidate manifest
         env:
           GHCR_PAT: ${{ secrets.GHCR_PAT }}
         run: |
           set -euo pipefail
-          python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
-            --repository slaid099/video-gen-2 \
-            --runtime-tag minimax-h3-runtime \
-            --runtime-digest "${{ steps.digests.outputs.runtime }}" \
-            --fl2va-tag minimax-h3-fl2va \
-            --fl2va-digest "${{ steps.digests.outputs.fl2va }}" \
-            --ref2va-tag minimax-h3-ref2va \
-            --ref2va-digest "${{ steps.digests.outputs.ref2va }}" \
-            --te-tag minimax-h3-te \
-            --te-digest "${{ steps.digests.outputs.te }}" \
-            --vae-tag minimax-h3-vae \
-            --vae-digest "${{ steps.digests.outputs.vae }}" \
-            --loras-tag minimax-h3-loras \
-            --loras-digest "${{ steps.digests.outputs.loras }}" \
-            --target-tag minimax-h3-v1-candidate \
+          args=(
+            --repository slaid099/video-gen-2
+            --profile "$PROFILE"
+            --runtime-digest "${{ steps.digests.outputs.runtime }}"
+            --fl2va-digest "${{ steps.digests.outputs.fl2va }}"
+            --te-digest "${{ steps.digests.outputs.te }}"
+            --vae-digest "${{ steps.digests.outputs.vae }}"
+            --loras-digest "${{ steps.digests.outputs.loras }}"
+            --target-tag "$CANDIDATE_TAG"
             --replace-tag
+          )
+          if [ "$PROFILE" = "full" ]; then
+            args+=(--ref2va-digest "${{ steps.digests.outputs.ref2va }}")
+          fi
+          python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
+            "${args[@]}"
           docker buildx imagetools inspect "$CANDIDATE_IMAGE"
 
       - name: Capture candidate digest
@@ -390,10 +417,11 @@ jobs:
         if: always()
         run: |
           {
-            echo "## video-gen-2:minimax-h3-v1 candidate"
+            echo "## video-gen-2:$FINAL_TAG candidate"
             echo ""
-            echo "- Final image built and published as \`minimax-h3-v1-candidate\` only."
-            echo "- \`minimax-h3-v1\` was not touched."
+            echo "- Final image built and published as \`$CANDIDATE_TAG\` only."
+            echo "- \`$FINAL_TAG\` was not touched."
+            echo "- profile: $PROFILE"
             echo "- runtime_only: ${{ inputs.runtime_only }} (weight groups rebuilt from ${{ inputs.source_digest }})"
             echo "- The candidate is verified by streaming its weight layers in the next job."
             echo "- CPU and offline validation only."
@@ -459,7 +487,8 @@ jobs:
           set -euo pipefail
           python3 build/video-gen-2-minimax-h3/verify_published.py \
             --repository slaid099/video-gen-2 \
-            --target-tag minimax-h3-v1-candidate \
+            --profile "$PROFILE" \
+            --target-tag "$CANDIDATE_TAG" \
             --expected-digest "$CANDIDATE_DIGEST" \
             --weights-dir "$WEIGHTS_DIR" | tee /tmp/minimax-h3-stream.json
 
@@ -480,7 +509,7 @@ jobs:
           docker run --rm --network none \
             -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
             --entrypoint python3 "$RUNTIME_REF" \
-            /opt/h3/verify_image.py
+            /opt/h3/verify_image.py --profile "$PROFILE"
 
       - name: Offline ComfyUI quick test
         run: |
@@ -528,17 +557,18 @@ jobs:
           # schema is live, the model bytes were verified by the stream and the
           # joined names are checked by the preflight of a real boot.
           docker exec minimax-h3-verify \
-            /opt/conda/bin/python3 /opt/h3/preflight.py --skip-models
+            /opt/conda/bin/python3 /opt/h3/preflight.py \
+            --profile "$PROFILE" --skip-models
           docker exec minimax-h3-verify \
             /opt/conda/bin/python3 /opt/h3/validate_workflows.py \
-            --skip-filenames
+            --profile "$PROFILE" --skip-filenames
           docker rm -f minimax-h3-verify
 
       - name: Report candidate verification scope
         if: always()
         run: |
           {
-            echo "## video-gen-2:minimax-h3-v1 candidate verification"
+            echo "## video-gen-2:$FINAL_TAG candidate verification"
             echo ""
             echo "- The candidate image was not pulled; only the runtime image was pulled."
             echo "- Every weight layer was streamed, decompressed and verified against the pinned sizes and SHA-256."
@@ -599,30 +629,31 @@ jobs:
         run: |
           set -euo pipefail
           python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
-            --only-tag minimax-h3-v1-candidate | tee /tmp/minimax-h3-candidate-cleanup.json
+            --profile "$PROFILE" \
+            --only-tag "$CANDIDATE_TAG" | tee /tmp/minimax-h3-candidate-cleanup.json
 
       - name: Promote the verified manifest
         env:
           GHCR_PAT: ${{ secrets.GHCR_PAT }}
         run: |
           set -euo pipefail
-          python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
-            --repository slaid099/video-gen-2 \
-            --runtime-tag minimax-h3-runtime \
-            --runtime-digest "$RUNTIME_DIGEST" \
-            --fl2va-tag minimax-h3-fl2va \
-            --fl2va-digest "$FL2VA_DIGEST" \
-            --ref2va-tag minimax-h3-ref2va \
-            --ref2va-digest "$REF2VA_DIGEST" \
-            --te-tag minimax-h3-te \
-            --te-digest "$TE_DIGEST" \
-            --vae-tag minimax-h3-vae \
-            --vae-digest "$VAE_DIGEST" \
-            --loras-tag minimax-h3-loras \
-            --loras-digest "$LORAS_DIGEST" \
-            --target-tag minimax-h3-v1 \
-            --expected-target-digest "$CANDIDATE_DIGEST" \
+          args=(
+            --repository slaid099/video-gen-2
+            --profile "$PROFILE"
+            --runtime-digest "$RUNTIME_DIGEST"
+            --fl2va-digest "$FL2VA_DIGEST"
+            --te-digest "$TE_DIGEST"
+            --vae-digest "$VAE_DIGEST"
+            --loras-digest "$LORAS_DIGEST"
+            --target-tag "$FINAL_TAG"
+            --expected-target-digest "$CANDIDATE_DIGEST"
             --promote
+          )
+          if [ "$PROFILE" = "full" ]; then
+            args+=(--ref2va-digest "$REF2VA_DIGEST")
+          fi
+          python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
+            "${args[@]}"
 
       - name: Confirm the promoted digest
         run: |
@@ -633,7 +664,7 @@ jobs:
             echo "::error::$FINAL_IMAGE is $digest, expected the verified $CANDIDATE_DIGEST"
             exit 1
           fi
-          echo "minimax-h3-v1 now points at the verified manifest $digest"
+          echo "$FINAL_TAG now points at the verified manifest $digest"
 
       - name: Delete temporary package versions
         env:
@@ -641,6 +672,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --profile "$PROFILE" \
             --require-final | tee /tmp/minimax-h3-cleanup.json
 
       - name: Confirm final state and unrelated tag
@@ -652,6 +684,7 @@ jobs:
           # resolving for as long as its manifest is still referenced, so
           # `imagetools inspect` cannot prove absence here.
           python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --profile "$PROFILE" \
             --require-final | tee /tmp/minimax-h3-confirm.json
           digest="$(docker buildx imagetools inspect \
             --format '{{.Manifest.Digest}}' "$FINAL_IMAGE")"
@@ -688,7 +721,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "## video-gen-2:minimax-h3-v1"
+            echo "## video-gen-2:$FINAL_TAG"
             echo ""
             echo "- The candidate was verified by streamed weight checks before the tag moved."
             echo "- The final image was not pulled on the runner."
@@ -707,7 +740,7 @@ jobs:
       packages: read
     env:
       WEIGHTS_DIR: /tmp/minimax-h3-weights
-      TARGET_TAG: ${{ inputs.target_tag }}
+      TARGET_TAG: ${{ inputs.target_tag != '' && inputs.target_tag || (inputs.profile == 'lite' && 'minimax-h3-lite-v1' || 'minimax-h3-v1') }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -735,6 +768,9 @@ jobs:
           test -n "$GHCR_PAT"
           printf '%s' "$GHCR_PAT" | docker login ghcr.io -u slaid099 --password-stdin
 
+      - name: Report the selected target
+        run: echo "Verifying $TARGET_TAG with the $PROFILE profile"
+
       - name: Verify published manifest
         env:
           GHCR_PAT: ${{ secrets.GHCR_PAT }}
@@ -743,6 +779,7 @@ jobs:
           set -euo pipefail
           args=(
             --repository slaid099/video-gen-2
+            --profile "$PROFILE"
             --target-tag "$TARGET_TAG"
             --verify-published
           )
@@ -775,6 +812,7 @@ jobs:
           set -euo pipefail
           args=(
             --repository slaid099/video-gen-2
+            --profile "$PROFILE"
             --target-tag "$TARGET_TAG"
             --weights-dir "$WEIGHTS_DIR"
           )
@@ -801,7 +839,7 @@ jobs:
           docker run --rm --network none \
             -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
             --entrypoint python3 "$RUNTIME_REF" \
-            /opt/h3/verify_image.py
+            /opt/h3/verify_image.py --profile "$PROFILE"
 
       - name: Offline ComfyUI quick test
         run: |
@@ -852,10 +890,11 @@ jobs:
           # schema is live, the model bytes were verified by the stream and the
           # joined names are checked by the preflight of a real boot.
           docker exec minimax-h3-verify \
-            /opt/conda/bin/python3 /opt/h3/preflight.py --skip-models
+            /opt/conda/bin/python3 /opt/h3/preflight.py \
+            --profile "$PROFILE" --skip-models
           docker exec minimax-h3-verify \
             /opt/conda/bin/python3 /opt/h3/validate_workflows.py \
-            --skip-filenames
+            --profile "$PROFILE" --skip-filenames
           docker rm -f minimax-h3-verify
 
       - name: Report recovery verification scope
@@ -928,7 +967,8 @@ jobs:
           set -euo pipefail
           python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
             --repository slaid099/video-gen-2 \
-            --target-tag minimax-h3-v1-candidate \
+            --profile "$PROFILE" \
+            --target-tag "$CANDIDATE_TAG" \
             --expected-target-digest "$PROMOTE_DIGEST" \
             --verify-published >/tmp/minimax-h3-candidate.json
           python3 - <<'PY'
@@ -955,30 +995,31 @@ jobs:
         run: |
           set -euo pipefail
           python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
-            --only-tag minimax-h3-v1-candidate
+            --profile "$PROFILE" \
+            --only-tag "$CANDIDATE_TAG"
 
       - name: Promote the verified manifest
         env:
           GHCR_PAT: ${{ secrets.GHCR_PAT }}
         run: |
           set -euo pipefail
-          python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
-            --repository slaid099/video-gen-2 \
-            --runtime-tag minimax-h3-runtime \
-            --runtime-digest "$RUNTIME_DIGEST" \
-            --fl2va-tag minimax-h3-fl2va \
-            --fl2va-digest "$FL2VA_DIGEST" \
-            --ref2va-tag minimax-h3-ref2va \
-            --ref2va-digest "$REF2VA_DIGEST" \
-            --te-tag minimax-h3-te \
-            --te-digest "$TE_DIGEST" \
-            --vae-tag minimax-h3-vae \
-            --vae-digest "$VAE_DIGEST" \
-            --loras-tag minimax-h3-loras \
-            --loras-digest "$LORAS_DIGEST" \
-            --target-tag minimax-h3-v1 \
-            --expected-target-digest "$PROMOTE_DIGEST" \
+          args=(
+            --repository slaid099/video-gen-2
+            --profile "$PROFILE"
+            --runtime-digest "$RUNTIME_DIGEST"
+            --fl2va-digest "$FL2VA_DIGEST"
+            --te-digest "$TE_DIGEST"
+            --vae-digest "$VAE_DIGEST"
+            --loras-digest "$LORAS_DIGEST"
+            --target-tag "$FINAL_TAG"
+            --expected-target-digest "$PROMOTE_DIGEST"
             --promote
+          )
+          if [ "$PROFILE" = "full" ]; then
+            args+=(--ref2va-digest "$REF2VA_DIGEST")
+          fi
+          python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
+            "${args[@]}"
 
       - name: Confirm the promoted digest
         run: |
@@ -989,7 +1030,7 @@ jobs:
             echo "::error::$FINAL_IMAGE is $digest, expected the verified $PROMOTE_DIGEST"
             exit 1
           fi
-          echo "minimax-h3-v1 now points at the verified manifest $digest"
+          echo "$FINAL_TAG now points at the verified manifest $digest"
 
       - name: Delete temporary package versions
         env:
@@ -997,6 +1038,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --profile "$PROFILE" \
             --require-final | tee /tmp/minimax-h3-cleanup.json
 
       - name: Confirm final state and unrelated tag
@@ -1008,6 +1050,7 @@ jobs:
           # resolving for as long as its manifest is still referenced, so
           # `imagetools inspect` cannot prove absence here.
           python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --profile "$PROFILE" \
             --require-final | tee /tmp/minimax-h3-confirm.json
           digest="$(docker buildx imagetools inspect \
             --format '{{.Manifest.Digest}}' "$FINAL_IMAGE")"
@@ -1044,7 +1087,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "## video-gen-2:minimax-h3-v1 promotion of a verified candidate"
+            echo "## video-gen-2:$FINAL_TAG promotion of a verified candidate"
             echo ""
             echo "- The candidate manifest was streamed and verified in the previous job."
             echo "- The tag moved only onto the digest that verification accepted."
@@ -1087,6 +1130,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --profile "$PROFILE" \
             | tee /tmp/minimax-h3-cleanup.json
 
       - name: Confirm cleanup state and unrelated tag
@@ -1116,9 +1160,9 @@ jobs:
           summary = json.loads(Path("/tmp/minimax-h3-cleanup.json").read_text().strip().splitlines()[-1])
           assert summary["verified"] is True, summary
           if summary["final_present"]:
-              print("minimax-h3-v1 is present:", summary["final_digest"])
+              print(f"{summary['profile']} final image is present:", summary["final_digest"])
           else:
-              print("minimax-h3-v1 is absent; temporary versions were still removed")
+              print(f"{summary['profile']} final image is absent; temporary versions were still removed")
           print("Temporary tags are absent and ltx-2.5 is unchanged")
           PY
 
@@ -1129,7 +1173,7 @@ jobs:
             echo "## video-gen-2 temporary version cleanup"
             echo ""
             echo "- Cleanup-only dispatch: no build, push, pull or smoke test."
-            echo "- Temporary tags \`minimax-h3-{runtime,fl2va,ref2va,te,vae,loras}\` and \`minimax-h3-v1-candidate\`: absent."
-            echo "- Final tag \`minimax-h3-v1\` and unrelated \`ltx-2.5\`: preserved."
+            echo "- Temporary tags of the \`$PROFILE\` profile: absent."
+            echo "- Final tag \`$FINAL_TAG\` (when present) and unrelated \`ltx-2.5\`: preserved."
             echo "- \`latest\`: absent."
           } >>"$GITHUB_STEP_SUMMARY"

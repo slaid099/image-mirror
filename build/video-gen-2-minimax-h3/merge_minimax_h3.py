@@ -17,6 +17,8 @@ import re
 from collections import namedtuple
 from pathlib import Path
 
+import h3_profile
+
 MERGE_MODULE = (
     Path(__file__).resolve().parents[1]
     / "article-gen-h3-ming"
@@ -27,27 +29,34 @@ merge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(merge)
 
 DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
-EXPECTED_TOTAL_LAYERS = 33
-EXPECTED_WEIGHT_LAYERS = 12
+# Backward-compatible Full aliases; every function uses the selected profile.
+EXPECTED_TOTAL_LAYERS = h3_profile.PROFILES["full"].total_layers
+EXPECTED_WEIGHT_LAYERS = h3_profile.PROFILES["full"].weight_layers
 
 GroupSpec = namedtuple("GroupSpec", "key tag layers")
 
 
-def group_specs():
-    """Return the five weight groups in final layer order.
+def contract(args_or_name=None):
+    """Return the profile contract from an args namespace or a name."""
+    if isinstance(args_or_name, h3_profile.Profile):
+        return args_or_name
+    if isinstance(args_or_name, str) or args_or_name is None:
+        name = args_or_name
+    else:
+        name = getattr(args_or_name, "profile", None)
+    return h3_profile.resolve_profile(name, require_marker=False)
+
+
+def group_specs(profile=None):
+    """Return the selected profile's weight groups in final layer order.
 
     ``layers`` is the number of OCI layer descriptors per group. The merge
     cannot compare raw model bytes: a layer descriptor's ``size`` is the
     compressed registry blob size. Raw sizes and SHA-256 hashes are checked
-    after extraction by ``verify_weights.py`` and ``verify_image.py``.
+    after extraction by ``verify_weights.py`` and ``verify_image.py``. Lite
+    has no ref2va group, so its temporary tags and label set never mention it.
     """
-    return (
-        GroupSpec("fl2va", "minimax-h3-fl2va", 3),
-        GroupSpec("ref2va", "minimax-h3-ref2va", 3),
-        GroupSpec("te", "minimax-h3-te", 4),
-        GroupSpec("vae", "minimax-h3-vae", 1),
-        GroupSpec("loras", "minimax-h3-loras", 1),
-    )
+    return contract(profile).groups
 
 
 def require_digest(digest, label):
@@ -111,7 +120,7 @@ def resolve_digests(registry, args):
     manifest without provenance labels; new builds carry the digests in the
     image labels, so they stay verifiable after the temporary tags are gone.
     """
-    for group in group_specs():
+    for group in group_specs(args):
         field = f"{group.key}_digest"
         if getattr(args, field) is None:
             setattr(args, field, tag_digest(
@@ -124,8 +133,12 @@ def resolve_digests(registry, args):
 
 def group_labels(args):
     """Return the provenance labels that make a merged image verifiable."""
-    labels = {"dev.slaid098.minimax-h3.runtime": args.runtime_digest}
-    for group in group_specs():
+    selected = contract(args)
+    labels = {
+        h3_profile.PROFILE_LABEL: selected.name,
+        "dev.slaid098.minimax-h3.runtime": args.runtime_digest,
+    }
+    for group in group_specs(args):
         labels[f"dev.slaid098.minimax-h3.{group.key}"] = getattr(
             args, f"{group.key}_digest"
         )
@@ -143,20 +156,24 @@ def resolve_published_digests(registry, args):
     if (
         args.runtime_digest
         and all(
-            getattr(args, f"{group.key}_digest") for group in group_specs()
+            getattr(args, f"{group.key}_digest") for group in group_specs(args)
         )
     ):
         return args
     digest = tag_digest(registry, args.target_tag)
     config = registry.config(registry.manifest(digest))
     labels = (config.get("config") or {}).get("Labels") or {}
+    selected = contract(args)
+    h3_profile.require_matching_label(
+        labels.get(h3_profile.PROFILE_LABEL), selected
+    )
     found_in_labels = False
     if args.runtime_digest is None:
         args.runtime_digest = labels.get(
             "dev.slaid098.minimax-h3.runtime"
         )
         found_in_labels = args.runtime_digest is not None
-    for group in group_specs():
+    for group in group_specs(args):
         field = f"{group.key}_digest"
         if getattr(args, field) is None:
             value = labels.get(f"dev.slaid098.minimax-h3.{group.key}")
@@ -212,16 +229,21 @@ def weight_group(registry, spec, tag, digest, tags_optional=False):
 
 def combined(registry, args):
     """Build the final layer list and config from runtime plus weight groups."""
+    selected = contract(args)
     runtime_digest = require_digest(args.runtime_digest, "runtime")
     tags_optional = getattr(args, "tags_optional", False)
     runtime = pinned_image(
         registry, args.runtime_tag, runtime_digest, "runtime", tags_optional
     )
     runtime_config = registry.config(runtime)
+    runtime_labels = (runtime_config.get("config") or {}).get("Labels") or {}
+    h3_profile.require_matching_label(
+        runtime_labels.get(h3_profile.PROFILE_LABEL), selected
+    )
     for index, layer in enumerate(runtime.get("layers", [])):
         check_layer_descriptor(layer, f"runtime[{index}]")
     groups = []
-    for group in group_specs():
+    for group in group_specs(selected):
         groups.append(weight_group(
             registry, group, getattr(args, f"{group.key}_tag"),
             getattr(args, f"{group.key}_digest"), tags_optional,
@@ -232,7 +254,11 @@ def combined(registry, args):
     # still needs the exact digests to recompose and prove the manifest.
     labels = dict((config.get("config") or {}).get("Labels") or {})
     for key, value in group_labels(args).items():
-        if not isinstance(value, str) or not DIGEST_PATTERN.fullmatch(value):
+        if (
+            key != h3_profile.PROFILE_LABEL
+            and (not isinstance(value, str)
+                 or not DIGEST_PATTERN.fullmatch(value))
+        ):
             raise RuntimeError(f"invalid provenance label {key}={value!r}")
         labels[key] = value
     config["config"] = {**(config.get("config") or {}), "Labels": labels}
@@ -265,11 +291,12 @@ def summary(registry, args, document):
     return {
         "registry": registry.host,
         "repository": registry.repository,
+        "profile": contract(args).name,
         "tag": args.target_tag,
         "runtime_digest": document["runtime_digest"],
         "groups": {
             group.key: getattr(args, f"{group.key}_digest")
-            for group in group_specs()
+            for group in group_specs(args)
         },
         "layers": len(document["layers"]),
         "weight_layers": sum(len(group[0]) for group in document["groups"]),
@@ -306,12 +333,19 @@ def compose_manifest(document):
 
 def merge_minimax(registry, args):
     """Publish the final manifest or, with --check-only, validate the inputs."""
+    selected = contract(args)
     if args.target_tag == "latest":
         raise RuntimeError("refusing to publish the latest tag")
     replace_tag = getattr(args, "replace_tag", False)
-    if replace_tag and args.target_tag != "minimax-h3-v1-candidate":
+    if replace_tag and args.target_tag != selected.candidate_tag:
         raise RuntimeError(
-            "--replace-tag is only allowed for minimax-h3-v1-candidate"
+            f"--replace-tag is only allowed for {selected.candidate_tag}"
+        )
+    foreign = h3_profile.final_tag_owner(args.target_tag)
+    if foreign is not None and foreign != selected.name:
+        raise RuntimeError(
+            f"refusing to publish the {foreign} final tag {args.target_tag} "
+            f"from the {selected.name} profile"
         )
     document = combined(registry, args)
     if args.check_only:
@@ -354,8 +388,14 @@ def promote(registry, args):
     verified, otherwise the tag never moves.
     """
     expected = require_digest(args.expected_target_digest, "expected-target")
+    selected = contract(args)
     if args.target_tag == "latest":
         raise RuntimeError("refusing to publish the latest tag")
+    if args.target_tag != selected.final_tag:
+        raise RuntimeError(
+            f"refusing to promote {args.target_tag}; the {selected.name} "
+            f"profile publishes {selected.final_tag}"
+        )
     document = combined(registry, args)
     manifest, config_bytes, digest = compose_manifest(document)
     if digest != expected:
@@ -403,6 +443,10 @@ def _matching_target(registry, args):
     digest = tag_digest(registry, args.target_tag)
     manifest = registry.manifest(digest)
     config = registry.config(manifest)
+    labels = (config.get("config") or {}).get("Labels") or {}
+    h3_profile.require_matching_label(
+        labels.get(h3_profile.PROFILE_LABEL), contract(args)
+    )
     if manifest.get("layers") != document["layers"]:
         raise RuntimeError(f"{args.target_tag} layers do not match the groups")
     if config != document["config"]:
@@ -444,15 +488,16 @@ def verify_published(registry, args):
             )
     total_layers = len(manifest["layers"])
     weight_layers = sum(len(group[0]) for group in document["groups"])
-    if total_layers != EXPECTED_TOTAL_LAYERS:
+    selected = contract(args)
+    if total_layers != selected.total_layers:
         raise RuntimeError(
             f"{args.target_tag} has {total_layers} layers, "
-            f"expected {EXPECTED_TOTAL_LAYERS}"
+            f"expected {selected.total_layers} for {selected.name}"
         )
-    if weight_layers != EXPECTED_WEIGHT_LAYERS:
+    if weight_layers != selected.weight_layers:
         raise RuntimeError(
             f"{args.target_tag} has {weight_layers} weight layers, "
-            f"expected {EXPECTED_WEIGHT_LAYERS}"
+            f"expected {selected.weight_layers} for {selected.name}"
         )
     for descriptor in manifest["layers"]:
         registry.require_blob(descriptor["digest"])
@@ -472,19 +517,23 @@ def main():
         "--repository", default="slaid099/video-gen-2",
         help="GHCR repository that receives the final manifest",
     )
-    parser.add_argument("--runtime-tag", default="minimax-h3-runtime")
+    parser.add_argument(
+        "--profile", default=None,
+        help="image profile to merge or verify (default: full)",
+    )
+    parser.add_argument("--runtime-tag", default=None)
     parser.add_argument("--runtime-digest", default=None)
-    parser.add_argument("--fl2va-tag", default="minimax-h3-fl2va")
+    parser.add_argument("--fl2va-tag", default=None)
     parser.add_argument("--fl2va-digest", default=None)
-    parser.add_argument("--ref2va-tag", default="minimax-h3-ref2va")
+    parser.add_argument("--ref2va-tag", default=None)
     parser.add_argument("--ref2va-digest", default=None)
-    parser.add_argument("--te-tag", default="minimax-h3-te")
+    parser.add_argument("--te-tag", default=None)
     parser.add_argument("--te-digest", default=None)
-    parser.add_argument("--vae-tag", default="minimax-h3-vae")
+    parser.add_argument("--vae-tag", default=None)
     parser.add_argument("--vae-digest", default=None)
-    parser.add_argument("--loras-tag", default="minimax-h3-loras")
+    parser.add_argument("--loras-tag", default=None)
     parser.add_argument("--loras-digest", default=None)
-    parser.add_argument("--target-tag", default="minimax-h3-v1")
+    parser.add_argument("--target-tag", default=None)
     parser.add_argument("--expected-target-digest", default=None)
     parser.add_argument(
         "--replace-tag", action="store_true",
@@ -513,16 +562,30 @@ def main():
              "digest must equal --expected-target-digest",
     )
     args = parser.parse_args()
+    try:
+        selected = contract(args)
+    except h3_profile.ProfileError as exc:
+        raise SystemExit(str(exc))
+    # The selected profile owns every tag default. Full keeps the names of the
+    # published image; Lite gets its own namespace so the two profiles can
+    # never overwrite each other's final or temporary tags.
+    if args.runtime_tag is None:
+        args.runtime_tag = selected.runtime_tag
+    for group in selected.groups:
+        field = f"{group.key}_tag"
+        if getattr(args, field) is None:
+            setattr(args, field, group.tag)
+    if args.target_tag is None:
+        args.target_tag = selected.final_tag
     password = os.environ.get("GHCR_PAT")
     if not password:
         raise SystemExit("GHCR_PAT is required for registry access")
     if not args.verify_published:
+        fields = ["runtime_digest"]
+        fields.extend(f"{group.key}_digest" for group in selected.groups)
         missing = [
             f"--{field.replace('_', '-')}"
-            for field in (
-                "runtime_digest", "fl2va_digest", "ref2va_digest",
-                "te_digest", "vae_digest", "loras_digest",
-            )
+            for field in fields
             if getattr(args, field) is None
         ]
         if missing:

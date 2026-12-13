@@ -1,4 +1,22 @@
+# The two published profiles share this runtime. ``full`` bakes T2V, I2V and
+# R2V; ``lite`` bakes only T2V and I2V. The selected name is validated, then
+# written to /opt/h3/profile and to the image label below, so boot, preflight,
+# verify and the registry helpers never have to guess from the environment.
+FROM alpine:3.21 AS h3-workflows
+ARG H3_PROFILE=full
+COPY build/video-gen-2-minimax-h3/workflows/api/ /opt/h3/workflows/
+COPY build/video-gen-2-minimax-h3/workflows/api-r2v/ /opt/h3/workflows-r2v/
+RUN case "$H3_PROFILE" in \
+        full) cp /opt/h3/workflows-r2v/*.json /opt/h3/workflows/ ;; \
+        lite) ;; \
+        *) echo "unknown H3_PROFILE=$H3_PROFILE" >&2; exit 1 ;; \
+    esac \
+    && rm -rf /opt/h3/workflows-r2v \
+    && test "$(find /opt/h3/workflows -name '*.json' | wc -l)" -eq \
+        "$([ "$H3_PROFILE" = full ] && echo 9 || echo 6)"
+
 FROM pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime
+ARG H3_PROFILE=full
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -60,19 +78,28 @@ RUN mkdir -p /workspace/ComfyUI/models/diffusion_models \
 
 # 6. Boot path and runtime assets: the explicit onstart/boot script, the
 # preflight and schema checks, the weight gate, the static image checker, the
-# nine API-format workflows and their node contract. No prompts, no seeds, no
-# scenes, no reference images.
+# profile contract, the profile's API-format workflows and their node contract.
+# No prompts, no seeds, no scenes, no reference images.
 COPY build/video-gen-2-minimax-h3/start.sh /start.sh
 COPY build/video-gen-2-minimax-h3/boot.sh /opt/h3/boot.sh
-COPY build/video-gen-2-minimax-h3/preflight.py /opt/h3/preflight.py
+COPY build/video-gen-2-minimax-h3/preflight.py build/video-gen-2-minimax-h3/h3_profile.py /opt/h3/
 COPY build/video-gen-2-minimax-h3/validate_workflows.py /opt/h3/validate_workflows.py
 COPY build/video-gen-2-minimax-h3/verify_weights.py /opt/h3/verify_weights.py
 COPY build/video-gen-2-minimax-h3/verify_image.py /opt/h3/verify_image.py
-COPY build/video-gen-2-minimax-h3/workflows/api/ /opt/h3/workflows/
+COPY --from=h3-workflows /opt/h3/workflows/ /opt/h3/workflows/
 COPY build/video-gen-2-minimax-h3/WORKFLOWS.md /opt/h3/WORKFLOWS.md
 
-RUN chmod +x /start.sh /opt/h3/boot.sh \
+LABEL dev.slaid098.minimax-h3.profile="$H3_PROFILE"
+
+RUN case "$H3_PROFILE" in full|lite) ;; \
+        *) echo "unknown H3_PROFILE=$H3_PROFILE" >&2; exit 1 ;; \
+    esac \
+    && printf '%s\n' "$H3_PROFILE" > /opt/h3/profile \
+    && chmod +x /start.sh /opt/h3/boot.sh \
     && /opt/conda/bin/python3 -c "import glob, json; [json.load(open(path)) for path in glob.glob('/opt/h3/workflows/*.json')]" \
+    && /opt/conda/bin/python3 /opt/h3/verify_image.py \
+        --profile "$H3_PROFILE" --require-marker \
+        --skip-runtime --skip-weights --skip-workspace \
     && bash -n /start.sh && bash -n /opt/h3/boot.sh
 
 WORKDIR /workspace/ComfyUI

@@ -7,6 +7,12 @@ the two VAEs and the four turbo LoRAs as full files. ``verify`` hashes the
 segments as a stream and never allocates a copy; a normal start joins the
 segments once, verifies the joined bytes and removes the segments. Any foreign,
 missing or out-of-order segment fails closed.
+
+The weight set is the selected profile's contract from ``h3_profile.py``. The
+Lite profile has no ref2va DiT and no ref2v LoRA, so the same helper both
+verifies its eleven entries and rejects those five files when they are mounted
+over a Lite runtime. The default stays ``full`` for the published Full image
+and its older recovery paths.
 """
 
 import argparse
@@ -16,66 +22,14 @@ import re
 import shutil
 from pathlib import Path
 
+import h3_profile
+
 CHUNK_SIZE = 8 * 1024 * 1024
 PART_INDEX = re.compile(r"\d{2}")
+WEIGHT_SUFFIXES = {".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf"}
 
-# relative path -> (size in bytes, sha256, expected part sizes or None)
-#
-# All non-LoRA files come from Comfy-Org/MiniMax-H3 at the pinned revision
-# 4b53a35191437de05370da548e59aeabe2a5a09a. The ref2v 8-step LoRA only exists in
-# lightx2v/Minimax-h3-Turbo at the pinned revision
-# 30f485ed874aa44c8183348ad361c5eabad318da. Every digest below was read from
-# the LFS pointer at that revision, not from a mutable main branch.
-#
-# The text encoder stays int8: NVFP4 needs Blackwell (sm_100) and A100 is
-# Ampere, so the nvfp4 weights from the unbuilt fat spec cannot run there.
-EXPECTED = {
-    "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors": (
-        20_970_379_616,
-        "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a",
-        (8_589_934_592, 8_589_934_592, 3_790_510_432),
-    ),
-    "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors": (
-        20_970_379_616,
-        "9255f52b6677845ad238f20dfaafa94727053694127ab7f255c048f0f9365779",
-        (8_589_934_592, 8_589_934_592, 3_790_510_432),
-    ),
-    "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors": (
-        27_141_342_152,
-        "bc2ced0fbea64757fa9acddccfc0b3f4819d1dcf1da6c124d690d368be283923",
-        (8_589_934_592, 8_589_934_592, 8_589_934_592, 1_371_538_376),
-    ),
-    "vae/minimax_h3_video_vae_int8_convrot.safetensors": (
-        2_811_065_184,
-        "52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e",
-        None,
-    ),
-    "vae/minimax_h3_audio_vae_fp32.safetensors": (
-        605_254_808,
-        "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48",
-        None,
-    ),
-    "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors": (
-        1_956_193_000,
-        "2339acdf19bfe123f46b971ea35d367a84adb85de43627e1eceafa5a5b2b111e",
-        None,
-    ),
-    "loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors": (
-        1_956_192_992,
-        "c396a9a06f58399e9df9754b18299818d84a2ddd371724ba48fe4a41221437dc",
-        None,
-    ),
-    "loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors": (
-        1_956_193_000,
-        "5b9ab5ade15d0775676d01a907268a69a1468dc6033b3b0d3ded5502f3ebb84c",
-        None,
-    ),
-    "loras/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors": (
-        1_956_193_000,
-        "6a56f41ab4229c9dd845b9501bbd475ee57e112d846cf2e819d534a1ae928c5a",
-        None,
-    ),
-}
+# The full model set, kept as the module default for older callers.
+EXPECTED = h3_profile.PROFILES["full"].weights
 
 
 def sha256_file(path: Path) -> str:
@@ -214,6 +168,40 @@ def verify_models(
             models_dir / relative, relative, expected_size, expected_sha,
             part_sizes, allow_parts,
         ))
+    errors.extend(check_unexpected(models_dir, expected))
+    return errors
+
+
+def check_unexpected(models_dir: Path, expected=EXPECTED) -> list[str]:
+    """Reject weight files that the selected profile must not bake.
+
+    Lite must not hide a ref2va DiT or a ref2v LoRA merely because it does not
+    load it: the files would still sit in the image and cost its size. Any
+    weight-like file outside the selected contract is an error.
+    """
+    expected_names = set()
+    for relative, (_size, _sha, parts) in expected.items():
+        expected_names.add(Path(relative).name)
+        if parts is not None:
+            for index in range(len(parts)):
+                expected_names.add(f"{Path(relative).name}.part{index:02d}")
+    if not models_dir.is_dir():
+        return []
+    errors = []
+    for path in sorted(models_dir.rglob("*")):
+        if not path.is_file() or path.name in expected_names:
+            continue
+        name = path.name.lower()
+        if name.startswith("put_"):
+            continue
+        if path.suffix.lower() in WEIGHT_SUFFIXES or (
+            ".part" in name
+            and Path(name.split(".part", 1)[0]).suffix.lower()
+            in WEIGHT_SUFFIXES
+        ):
+            errors.append(
+                f"unexpected weight file: {path.relative_to(models_dir)}"
+            )
     return errors
 
 
@@ -298,6 +286,7 @@ def join_models(models_dir: Path, expected=EXPECTED) -> list[str]:
         for part in parts:
             part.unlink()
         print(f"Joined and verified {relative}", flush=True)
+    errors.extend(check_unexpected(models_dir, expected))
     return errors
 
 
@@ -311,6 +300,20 @@ def main() -> int:
             os.environ.get("COMFYUI_MODELS_DIR", "/workspace/ComfyUI/models")
         ),
     )
+    parser.add_argument(
+        "--profile",
+        default=None,
+        help="image profile whose weight set is verified (default: the baked "
+             "marker, then full)",
+    )
+    parser.add_argument(
+        "--profile-marker", type=Path, default=h3_profile.PROFILE_MARKER,
+        help="baked profile marker written by the runtime Dockerfile",
+    )
+    parser.add_argument(
+        "--require-marker", action="store_true",
+        help="fail when the baked profile marker is missing (boot path)",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--allow-parts",
@@ -323,18 +326,36 @@ def main() -> int:
         help="join split parts once, verify the result and remove the parts",
     )
     args = parser.parse_args()
+    try:
+        contract = h3_profile.resolve_profile(
+            args.profile,
+            marker_path=args.profile_marker,
+            require_marker=True if args.require_marker else None,
+        )
+    except h3_profile.ProfileError as exc:
+        print(f"error: {exc}", flush=True)
+        return 1
+    print(f"profile: {contract.name}", flush=True)
     if args.join_parts:
-        errors = join_models(args.models_dir)
+        errors = join_models(args.models_dir, contract.weights)
     else:
-        errors = verify_models(args.models_dir, allow_parts=args.allow_parts)
+        errors = verify_models(
+            args.models_dir, allow_parts=args.allow_parts,
+            expected=contract.weights,
+        )
     if errors:
         for error in errors:
             print(error, flush=True)
         return 1
     if args.join_parts:
-        print("All MiniMax H3 video weights joined and verified.", flush=True)
+        print(
+            f"All MiniMax H3 {contract.name} video weights joined and verified.",
+            flush=True,
+        )
     else:
-        print("All MiniMax H3 video weights verified.", flush=True)
+        print(
+            f"All MiniMax H3 {contract.name} video weights verified.", flush=True
+        )
     return 0
 
 

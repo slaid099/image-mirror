@@ -22,17 +22,20 @@ REPO_ROOT = BUILD_DIR.parents[1]
 sys.path.insert(0, str(BUILD_DIR))
 
 import cleanup_package_versions as cleanup  # noqa: E402
+import h3_profile  # noqa: E402
 import merge_minimax_h3 as merge_mod  # noqa: E402
 import preflight  # noqa: E402
 import regroup_published  # noqa: E402
 import validate_workflows  # noqa: E402
 import verify_image  # noqa: E402
+import verify_published  # noqa: E402
 import verify_weights  # noqa: E402
 
 WORKFLOW_FILE = (
     REPO_ROOT / ".github" / "workflows" / "build-video-gen-2-minimax-h3.yml"
 )
 WORKFLOWS_DIR = BUILD_DIR / "workflows" / "api"
+R2V_WORKFLOWS_DIR = BUILD_DIR / "workflows" / "api-r2v"
 
 
 def write(path, content):
@@ -217,11 +220,15 @@ class VerifyAndJoinTest(unittest.TestCase):
 
 
 class WorkflowDocumentTest(unittest.TestCase):
-    """The nine shipped API workflows must satisfy their mode rules."""
+    """The shipped API workflows must satisfy their mode rules."""
 
     def load(self, name):
-        """Load one shipped workflow document."""
-        return json.loads((WORKFLOWS_DIR / name).read_text())
+        """Load one shipped workflow document from its single source."""
+        for directory in (WORKFLOWS_DIR, R2V_WORKFLOWS_DIR):
+            path = directory / name
+            if path.is_file():
+                return json.loads(path.read_text())
+        raise FileNotFoundError(name)
 
     def check(self, name, document):
         """Run the static checker for one workflow name."""
@@ -249,12 +256,17 @@ class WorkflowDocumentTest(unittest.TestCase):
                 )
 
     def test_the_workflow_set_is_exactly_the_nine_presets(self):
-        found = {path.name for path in WORKFLOWS_DIR.glob("*.json")}
-        self.assertEqual(found, set(verify_image.WORKFLOWS))
-        self.assertEqual(len(found), 9)
+        common = {path.name for path in WORKFLOWS_DIR.glob("*.json")}
+        reference = {path.name for path in R2V_WORKFLOWS_DIR.glob("*.json")}
+        self.assertEqual(common, set(h3_profile.COMMON_WORKFLOWS))
+        self.assertEqual(reference, set(h3_profile.R2V_WORKFLOWS))
+        self.assertEqual(len(common), 6)
+        self.assertEqual(len(reference), 3)
+        self.assertEqual(common | reference, set(verify_image.WORKFLOWS))
         for mode in ("t2v", "i2v", "r2v"):
             for suffix in ("_20", "_8", "_4"):
-                self.assertIn(f"video_minimax_h3_{mode}{suffix}.json", found)
+                self.assertIn(f"video_minimax_h3_{mode}{suffix}.json",
+                              common | reference)
 
     def test_baked_prompt_is_rejected(self):
         name = "video_minimax_h3_t2v_20.json"
@@ -408,7 +420,11 @@ class WorkspaceAndWeightLayoutTest(unittest.TestCase):
             root = Path(tmp)
             comfyui = self.make_workspace(root)
             self.assertEqual(
-                verify_image.check_workspace(root, comfyui, WORKFLOWS_DIR), []
+                verify_image.check_workspace(
+                    root, comfyui, WORKFLOWS_DIR,
+                    contract=h3_profile.profile("lite"),
+                ),
+                [],
             )
 
     def test_input_image_and_extra_user_file_are_rejected(self):
@@ -417,7 +433,10 @@ class WorkspaceAndWeightLayoutTest(unittest.TestCase):
             comfyui = self.make_workspace(root)
             write(comfyui / "input" / "example.png", b"png")
             write(comfyui / "user" / "default" / "notes.txt", b"x")
-            errors = verify_image.check_workspace(root, comfyui, WORKFLOWS_DIR)
+            errors = verify_image.check_workspace(
+                root, comfyui, WORKFLOWS_DIR,
+                contract=h3_profile.profile("lite"),
+            )
             self.assertTrue(any("baked input files" in error
                                 for error in errors))
             self.assertTrue(any("unexpected user files" in error
@@ -429,8 +448,11 @@ class WorkspaceAndWeightLayoutTest(unittest.TestCase):
             comfyui = self.make_workspace(root)
             workflows = Path(tmp) / "workflows"
             workflows.mkdir()
-            errors = verify_image.check_workspace(root, comfyui, workflows)
-            self.assertTrue(any("workflow files are" in error
+            errors = verify_image.check_workspace(
+                root, comfyui, workflows,
+                contract=h3_profile.profile("lite"),
+            )
+            self.assertTrue(any("missing workflow files" in error
                                 for error in errors))
 
     def test_weight_layout_checks_parts_sizes_and_total(self):
@@ -447,34 +469,31 @@ class WorkspaceAndWeightLayoutTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             models = Path(tmp) / "models"
             write(models / expected_file, content)
-            with mock.patch.object(verify_weights, "EXPECTED", contract):
-                with mock.patch.object(
-                    verify_image, "TOTAL_WEIGHT_BYTES", len(content)
-                ):
-                    self.assertEqual(
-                        verify_image.check_weight_layout(
-                            models, {expected_file: len(content)}
-                        ),
-                        [],
-                    )
-                write(models / "vae/extra.safetensors", b"x")
-                expected = {
-                    expected_file: len(content),
-                    "vae/extra.safetensors": 1,
-                }
-                with mock.patch.object(
-                    verify_image, "TOTAL_WEIGHT_BYTES", len(content) + 1
-                ):
-                    self.assertEqual(
-                        verify_image.check_weight_layout(models, expected), []
-                    )
-                write(models / "vae/unexpected.safetensors", b"x")
-                with mock.patch.object(
-                    verify_image, "TOTAL_WEIGHT_BYTES", len(content) + 1
-                ):
-                    errors = verify_image.check_weight_layout(models, expected)
-                self.assertTrue(any("unexpected weight files" in error
-                                    for error in errors))
+            self.assertEqual(
+                verify_image.check_weight_layout(
+                    models,
+                    expected={expected_file: len(content)},
+                    weights=contract,
+                ),
+                [],
+            )
+            write(models / "vae/extra.safetensors", b"x")
+            expected = {
+                expected_file: len(content),
+                "vae/extra.safetensors": 1,
+            }
+            self.assertEqual(
+                verify_image.check_weight_layout(
+                    models, expected=expected, weights=contract
+                ),
+                [],
+            )
+            write(models / "vae/unexpected.safetensors", b"x")
+            errors = verify_image.check_weight_layout(
+                models, expected=expected, weights=contract
+            )
+            self.assertTrue(any("unexpected weight files" in error
+                                for error in errors))
 
     def test_weight_layout_accepts_full_file_models(self):
         content = b"abcdef"
@@ -489,68 +508,68 @@ class WorkspaceAndWeightLayoutTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             models = Path(tmp) / "models"
             write(models / relative, content)
-            with mock.patch.object(
-                verify_weights, "EXPECTED", contract
-            ), mock.patch.object(
-                verify_image, "TOTAL_WEIGHT_BYTES", len(content)
-            ):
-                self.assertEqual(
-                    verify_image.check_weight_layout(
-                        models, {relative: len(content)}
-                    ),
-                    [],
-                )
-            write(models / f"{relative}.part00", content)
-            with mock.patch.object(
-                verify_weights, "EXPECTED", contract
-            ), mock.patch.object(
-                verify_image, "TOTAL_WEIGHT_BYTES", 2 * len(content)
-            ):
-                errors = verify_image.check_weight_layout(
+            self.assertEqual(
+                verify_image.check_weight_layout(
                     models,
-                    {
-                        relative: len(content),
-                        f"{relative}.part00": len(content),
-                    },
-                )
+                    expected={relative: len(content)},
+                    weights=contract,
+                ),
+                [],
+            )
+            write(models / f"{relative}.part00", content)
+            errors = verify_image.check_weight_layout(
+                models,
+                expected={
+                    relative: len(content),
+                    f"{relative}.part00": len(content),
+                },
+                weights=contract,
+            )
             self.assertTrue(any("must be a full file" in error
                                 for error in errors))
             (models / relative).unlink()
-            with mock.patch.object(
-                verify_weights, "EXPECTED", contract
-            ), mock.patch.object(
-                verify_image, "TOTAL_WEIGHT_BYTES", len(content)
-            ):
-                errors = verify_image.check_weight_layout(
-                    models, {f"{relative}.part00": len(content)}
-                )
+            errors = verify_image.check_weight_layout(
+                models,
+                expected={f"{relative}.part00": len(content)},
+                weights=contract,
+            )
             self.assertTrue(any("missing full file" in error
                                 for error in errors))
 
     def test_the_shipped_contract_sums_to_the_expected_total(self):
-        total = sum(
-            size for size, _sha, _parts in verify_weights.EXPECTED.values()
-        )
-        self.assertEqual(total, verify_image.TOTAL_WEIGHT_BYTES)
+        full = h3_profile.profile("full")
+        lite = h3_profile.profile("lite")
+        total = sum(size for size, _sha, _parts in full.weights.values())
+        self.assertEqual(total, full.total_weight_bytes)
         self.assertEqual(total, 80_323_193_368)
-        self.assertEqual(len(verify_weights.EXPECTED), 9)
+        self.assertEqual(len(full.weights), 9)
+        self.assertEqual(len(full.weight_files), 16)
         self.assertEqual(
             sum(
-                1 for _size, _sha, parts in verify_weights.EXPECTED.values()
+                1 for _size, _sha, parts in full.weights.values()
                 if parts is not None
             ),
             3,
         )
+        lite_total = sum(
+            size for size, _sha, _parts in lite.weights.values()
+        )
+        self.assertEqual(lite_total, lite.total_weight_bytes)
+        self.assertEqual(lite_total, 55_440_427_752)
+        self.assertEqual(len(lite.weights), 6)
+        self.assertEqual(len(lite.weight_files), 11)
 
     def test_the_layout_contract_matches_the_weight_contract(self):
+        full = h3_profile.profile("full")
         expected = {}
-        for relative, (size, _sha, parts) in verify_weights.EXPECTED.items():
+        for relative, (size, _sha, parts) in full.weights.items():
             if parts is None:
                 expected[relative] = size
             else:
                 for index, part_size in enumerate(parts):
                     expected[f"{relative}.part{index:02d}"] = part_size
         self.assertEqual(expected, verify_image.WEIGHT_FILES)
+        self.assertEqual(expected, full.weight_files)
 
 
 def sha(text):
@@ -777,7 +796,9 @@ class MergeCompositionTest(unittest.TestCase):
             ]),
         )
         self.assertNotEqual(compressed, 72_498_421_376)
-        self.assertNotEqual(compressed, verify_image.TOTAL_WEIGHT_BYTES)
+        self.assertNotEqual(
+            compressed, h3_profile.profile("full").total_weight_bytes
+        )
         self.assertEqual(len(document["layers"]), 4 + 12)
 
     def test_invalid_layer_descriptor_is_rejected(self):
@@ -1477,6 +1498,426 @@ class LiveSchemaCheckTest(unittest.TestCase):
         self.assertEqual(relaxed, [])
 
 
+class ProfileContractTest(unittest.TestCase):
+    """The Full and Lite contracts are the single source for every helper."""
+
+    def read(self, name):
+        """Read one build asset."""
+        return (BUILD_DIR / name).read_text()
+
+    def lite_registry(self):
+        """Return a fake registry and arguments for the Lite contract."""
+        registry = FakeRegistry()
+        args = merge_args(
+            profile="lite",
+            runtime_tag="minimax-h3-lite-runtime",
+            fl2va_tag="minimax-h3-lite-fl2va",
+            ref2va_tag="minimax-h3-lite-ref2va",
+            ref2va_digest=None,
+            te_tag="minimax-h3-lite-te",
+            vae_tag="minimax-h3-lite-vae",
+            loras_tag="minimax-h3-lite-loras",
+            target_tag="minimax-h3-lite-v1",
+        )
+        registry.add_image(
+            args.runtime_tag, (512_345_678,) * 20, base_size=5
+        )
+        for tag, layers in (
+            (args.fl2va_tag, FL2VA_LAYERS),
+            (args.te_tag, TE_LAYERS),
+            (args.vae_tag, VAE_LAYERS),
+            (args.loras_tag, LORA_LAYERS),
+        ):
+            registry.add_image(tag, layers)
+        for field, tag in (
+            ("runtime", args.runtime_tag),
+            ("fl2va", args.fl2va_tag),
+            ("te", args.te_tag),
+            ("vae", args.vae_tag),
+            ("loras", args.loras_tag),
+        ):
+            setattr(args, f"{field}_digest", registry.tags[tag])
+        return registry, args
+
+    def published_lite(self):
+        """Publish the fake Lite manifest and pin its digest."""
+        registry, args = self.lite_registry()
+        merge_mod.merge_minimax(registry, args)
+        args.expected_target_digest = registry.tags[args.target_tag]
+        return registry, args
+
+    def test_profile_contracts_have_the_required_counts_and_totals(self):
+        full = h3_profile.profile("full")
+        lite = h3_profile.profile("lite")
+        self.assertEqual(len(full.workflows), 9)
+        self.assertEqual(len(full.weight_files), 16)
+        self.assertEqual(full.weight_layers, 12)
+        self.assertEqual(full.total_layers, 33)
+        self.assertEqual(full.total_weight_bytes, 80_323_193_368)
+        self.assertEqual(len(lite.workflows), 6)
+        self.assertEqual(len(lite.weight_files), 11)
+        self.assertEqual(lite.weight_layers, 9)
+        self.assertEqual(lite.total_layers, 30)
+        self.assertEqual(lite.total_weight_bytes, 55_440_427_752)
+        self.assertEqual(h3_profile.profile().name, "full")
+        self.assertEqual(full.runtime_tag, "minimax-h3-runtime")
+        self.assertEqual(lite.final_tag, "minimax-h3-lite-v1")
+        self.assertEqual(verify_image.WEIGHT_FILES, full.weight_files)
+        self.assertEqual(verify_weights.EXPECTED, full.weights)
+        self.assertEqual(merge_mod.EXPECTED_TOTAL_LAYERS, 33)
+        self.assertEqual(merge_mod.EXPECTED_WEIGHT_LAYERS, 12)
+        self.assertEqual(len(cleanup.TEMP_TAGS), 7)
+
+    def test_lite_profile_excludes_the_r2v_weights_and_workflows(self):
+        lite = h3_profile.profile("lite")
+        weights = set(lite.weights)
+        self.assertNotIn(f"diffusion_models/{h3_profile.REF2VA}", weights)
+        self.assertNotIn(f"loras/{h3_profile.LORA_REF2V_4}", weights)
+        self.assertNotIn(f"loras/{h3_profile.LORA_REF2V_8}", weights)
+        for kept in (
+            f"diffusion_models/{h3_profile.FL2VA}",
+            f"text_encoders/{h3_profile.TEXT_ENCODER}",
+            f"vae/{h3_profile.VIDEO_VAE}",
+            f"vae/{h3_profile.AUDIO_VAE}",
+            f"loras/{h3_profile.LORA_FL2V_8}",
+            f"loras/{h3_profile.LORA_FL2V_4}",
+        ):
+            self.assertIn(kept, weights)
+        self.assertEqual(
+            set(live for live in h3_profile.R2V_WORKFLOWS)
+            & set(lite.workflows),
+            set(),
+        )
+
+    def test_profile_common_workflows_are_single_copies_byte_for_byte(self):
+        full = h3_profile.profile("full")
+        lite = h3_profile.profile("lite")
+        common = list(h3_profile.COMMON_WORKFLOWS)
+        self.assertEqual(list(full.workflows)[:len(common)], common)
+        self.assertEqual(list(lite.workflows), common)
+        digests = {}
+        for name in common:
+            path = WORKFLOWS_DIR / name
+            self.assertTrue(path.is_file(), name)
+            self.assertFalse((R2V_WORKFLOWS_DIR / name).exists(), name)
+            # A second copy anywhere under build/ would let the profiles drift.
+            copies = sorted(
+                candidate
+                for candidate in (BUILD_DIR / "workflows").rglob(name)
+            )
+            self.assertEqual(copies, [path], name)
+            digests[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(len(digests), 6)
+        dockerfile = self.read("Dockerfile")
+        self.assertEqual(
+            dockerfile.count(
+                "workflows/api/ /opt/h3/workflows/"
+            ),
+            1,
+        )
+        # Both profiles start from that one COPY; Full only adds the R2V
+        # documents from their own directory, so the six common bytes are the
+        # same files in both images.
+        self.assertLess(
+            dockerfile.index("workflows/api/ /opt/h3/workflows/"),
+            dockerfile.index("workflows/api-r2v/ /opt/h3/workflows-r2v/"),
+        )
+        self.assertNotIn("workflows-lite", dockerfile)
+        self.assertNotIn("workflows-full", dockerfile)
+        self.assertEqual(
+            len(list(WORKFLOWS_DIR.glob("*.json"))), 6
+        )
+        self.assertEqual(
+            len(list(R2V_WORKFLOWS_DIR.glob("*.json"))), 3
+        )
+
+    def test_lite_profile_check_passes_on_the_six_workflow_set(self):
+        self.assertEqual(
+            verify_image.check_workflows(
+                WORKFLOWS_DIR, h3_profile.profile("lite")
+            ),
+            [],
+        )
+
+    def test_lite_profile_check_rejects_the_nine_workflow_set(self):
+        errors = verify_image.check_workflow_sources(
+            [WORKFLOWS_DIR, R2V_WORKFLOWS_DIR],
+            h3_profile.profile("lite"),
+        )
+        self.assertTrue(
+            any("unexpected workflow files" in error for error in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("r2v" in error for error in errors), errors
+        )
+
+    def test_full_profile_check_passes_across_the_split_sources(self):
+        self.assertEqual(
+            verify_image.check_workflow_sources(
+                [WORKFLOWS_DIR, R2V_WORKFLOWS_DIR],
+                h3_profile.profile("full"),
+            ),
+            [],
+        )
+
+    def test_full_profile_check_rejects_the_six_workflow_set(self):
+        errors = verify_image.check_workflows(
+            WORKFLOWS_DIR, h3_profile.profile("full")
+        )
+        self.assertTrue(
+            any("missing workflow files" in error for error in errors),
+            errors,
+        )
+
+    def test_lite_profile_rejects_foreign_weight_files(self):
+        lite = h3_profile.profile("lite")
+        full = h3_profile.profile("full")
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Path(tmp)
+            foreign = [
+                f"diffusion_models/{h3_profile.REF2VA}.part00",
+                f"loras/{h3_profile.LORA_REF2V_4}",
+                f"loras/{h3_profile.LORA_REF2V_8}",
+            ]
+            for relative in foreign:
+                write(models / relative, b"x")
+            errors = verify_weights.check_unexpected(models, lite.weights)
+            self.assertEqual(len(errors), len(foreign), errors)
+            self.assertTrue(
+                all("unexpected weight file" in error for error in errors)
+            )
+            self.assertEqual(
+                verify_weights.check_unexpected(models, full.weights), []
+            )
+
+    def test_profile_marker_and_label_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "profile"
+            with self.assertRaises(h3_profile.ProfileError):
+                h3_profile.resolve_profile(
+                    "lite", marker_path=marker, require_marker=True
+                )
+            marker.write_text("lite\n")
+            self.assertEqual(
+                h3_profile.resolve_profile(
+                    None, marker_path=marker, require_marker=True
+                ).name,
+                "lite",
+            )
+            with self.assertRaises(h3_profile.ProfileError):
+                h3_profile.resolve_profile(
+                    "full", marker_path=marker, require_marker=True
+                )
+            marker.write_text("unknown\n")
+            with self.assertRaises(h3_profile.ProfileError):
+                h3_profile.read_marker(marker)
+        self.assertEqual(
+            h3_profile.require_matching_label(
+                None, h3_profile.profile("full")
+            ).name,
+            "full",
+        )
+        with self.assertRaises(h3_profile.ProfileError):
+            h3_profile.require_matching_label(
+                "lite", h3_profile.profile("full")
+            )
+        self.assertEqual(
+            h3_profile.require_matching_label(
+                "lite", h3_profile.profile("lite")
+            ).name,
+            "lite",
+        )
+
+    def test_lite_profile_merge_appends_only_its_nine_layers(self):
+        registry, args = self.lite_registry()
+        document = merge_mod.combined(registry, args)
+        specs = merge_mod.group_specs(args)
+        self.assertEqual(
+            [spec.key for spec in specs], ["fl2va", "te", "vae", "loras"]
+        )
+        self.assertEqual(
+            sum(len(group[0]) for group in document["groups"]), 9
+        )
+        self.assertEqual(len(document["layers"]), 30)
+        labels = document["config"]["config"]["Labels"]
+        self.assertEqual(labels[h3_profile.PROFILE_LABEL], "lite")
+        self.assertNotIn("dev.slaid098.minimax-h3.ref2va", labels)
+        merge_mod.merge_minimax(registry, args)
+        args.expected_target_digest = registry.tags[args.target_tag]
+        self.assertEqual(
+            merge_mod.verify_published(registry, args),
+            args.expected_target_digest,
+        )
+
+    def test_lite_profile_refuses_to_publish_the_full_final_tag(self):
+        registry, args = self.lite_registry()
+        args.target_tag = "minimax-h3-v1"
+        with self.assertRaisesRegex(RuntimeError, "from the lite profile"):
+            merge_mod.merge_minimax(registry, args)
+        self.assertEqual(registry.published, [])
+
+    def test_profile_cross_check_rejects_a_published_foreign_image(self):
+        registry, args = self.published_lite()
+        registry.add_image("minimax-h3-lite-ref2va", FL2VA_LAYERS)
+        full_args = merge_args(
+            profile="full",
+            target_tag=args.target_tag,
+            runtime_tag="minimax-h3-lite-runtime",
+            fl2va_tag="minimax-h3-lite-fl2va",
+            ref2va_tag="minimax-h3-lite-ref2va",
+            ref2va_digest=registry.tags["minimax-h3-lite-ref2va"],
+            te_tag="minimax-h3-lite-te",
+            vae_tag="minimax-h3-lite-vae",
+            loras_tag="minimax-h3-lite-loras",
+        )
+        for field in ("runtime", "fl2va", "te", "vae", "loras"):
+            tag = getattr(full_args, f"{field}_tag")
+            setattr(full_args, f"{field}_digest", registry.tags[tag])
+        with self.assertRaisesRegex(RuntimeError, "contradicts"):
+            merge_mod.verify_published(registry, full_args)
+        with self.assertRaisesRegex(
+            verify_published.VerificationError, "expected 33 for full"
+        ):
+            verify_published.load_published(
+                registry, args.target_tag, profile="full"
+            )
+        full_test = VerifyPublishedManifestTest()
+        full_registry, full_published = full_test.published_registry()
+        lite_args = merge_args(
+            profile="lite",
+            target_tag=full_published.target_tag,
+        )
+        for field in ("runtime", "fl2va", "te", "vae", "loras"):
+            tag = getattr(lite_args, f"{field}_tag")
+            setattr(lite_args, f"{field}_digest", full_registry.tags[tag])
+        with self.assertRaisesRegex(RuntimeError, "contradicts"):
+            merge_mod.verify_published(full_registry, lite_args)
+        with self.assertRaisesRegex(
+            verify_published.VerificationError, "expected 30 for lite"
+        ):
+            verify_published.load_published(
+                full_registry, full_published.target_tag, profile="lite"
+            )
+
+    def test_profile_regroup_slices_the_lite_weight_layers(self):
+        registry, args = self.published_lite()
+        source = registry.tags[args.target_tag]
+        source_manifest = registry.manifest(source)
+        source_config = registry.config(source_manifest)
+        for spec in h3_profile.profile("lite").groups:
+            registry.tags.pop(spec.tag, None)
+        groups = regroup_published.publish_groups(
+            registry, source, profile="lite"
+        )
+        self.assertEqual(
+            sorted(groups), ["fl2va", "loras", "te", "vae"]
+        )
+        for spec in h3_profile.profile("lite").groups:
+            self.assertEqual(registry.tags[spec.tag], groups[spec.key])
+            setattr(args, f"{spec.key}_digest", groups[spec.key])
+        document = merge_mod.combined(registry, args)
+        self.assertEqual(len(document["layers"]), 30)
+        self.assertEqual(
+            document["layers"][-9:], source_manifest["layers"][-9:]
+        )
+        self.assertEqual(
+            document["config"]["rootfs"]["diff_ids"][-9:],
+            source_config["rootfs"]["diff_ids"][-9:],
+        )
+        with self.assertRaisesRegex(RuntimeError, "contradicts"):
+            regroup_published.publish_groups(
+                registry, source, profile="full"
+            )
+
+    def test_profile_cleanup_tags_never_satisfy_the_other_profile(self):
+        lite = h3_profile.profile("lite")
+        full = h3_profile.profile("full")
+        with self.assertRaises(cleanup.CleanupError):
+            cleanup.cleanup_tag(
+                "minimax-h3-v1-candidate", selected=lite
+            )
+        with self.assertRaises(cleanup.CleanupError):
+            cleanup.cleanup_tag(
+                "minimax-h3-lite-v1-candidate", selected=full
+            )
+        full_versions = [
+            version(1, "sha256:final", ["minimax-h3-v1"]),
+            version(2, "sha256:ltx", [cleanup.PRESERVED_TAG]),
+            version(3, "sha256:runtime", ["minimax-h3-runtime"]),
+            version(4, "sha256:candidate", ["minimax-h3-v1-candidate"]),
+        ]
+        with mock.patch.object(
+            cleanup, "load_versions", return_value=full_versions
+        ):
+            self.assertEqual(
+                cleanup.cleanup(require_final=False, selected=lite), []
+            )
+        lite_versions = [
+            version(10, "sha256:lite-final", ["minimax-h3-lite-v1"]),
+            version(2, "sha256:ltx", [cleanup.PRESERVED_TAG]),
+            version(11, "sha256:lite-runtime", ["minimax-h3-lite-runtime"]),
+        ]
+        with mock.patch.object(
+            cleanup, "load_versions", return_value=lite_versions
+        ):
+            self.assertEqual(
+                cleanup.cleanup(require_final=False, selected=full), []
+            )
+        state = cleanup.preconditions(
+            lite_versions, require_final=False, selected=full
+        )
+        self.assertIsNone(state.final_id)
+        with self.assertRaisesRegex(cleanup.CleanupError, "found 0"):
+            cleanup.preconditions(
+                lite_versions, require_final=True, selected=full
+            )
+
+    def test_profile_build_assets_select_the_baked_contract(self):
+        dockerfile = self.read("Dockerfile")
+        self.assertIn("ARG H3_PROFILE=full", dockerfile)
+        self.assertIn(
+            'LABEL dev.slaid098.minimax-h3.profile="$H3_PROFILE"',
+            dockerfile,
+        )
+        self.assertIn("> /opt/h3/profile", dockerfile)
+        self.assertIn(
+            "full) cp /opt/h3/workflows-r2v/*.json /opt/h3/workflows/ ;;",
+            dockerfile,
+        )
+        self.assertIn("lite) ;;", dockerfile)
+        self.assertIn('--profile "$H3_PROFILE" --require-marker', dockerfile)
+        loras = self.read("Dockerfile.loras")
+        self.assertIn("ARG H3_PROFILE=full", loras)
+        self.assertIn('if [ "$H3_PROFILE" = "full" ]', loras)
+        self.assertIn(h3_profile.LORA_REF2V_4, loras)
+        self.assertIn(h3_profile.LORA_REF2V_8, loras)
+        for helper in (
+            "verify_weights.py", "verify_image.py", "preflight.py",
+            "validate_workflows.py", "regroup_published.py",
+            "cleanup_package_versions.py", "verify_published.py",
+        ):
+            self.assertIn("--profile", self.read(helper), helper)
+
+    def test_profile_workflow_dispatch_and_recovery_use_the_profile(self):
+        workflow = WORKFLOW_FILE.read_text()
+        self.assertIn("      profile:\n", workflow)
+        self.assertIn("        default: full", workflow)
+        self.assertIn("PROFILE: ${{ inputs.profile || 'full' }}", workflow)
+        for needle in (
+            "--profile \"$PROFILE\"",
+            "--source-tag \"$FINAL_TAG\"",
+            "--only-tag \"$CANDIDATE_TAG\"",
+            "target_tag=$EXPECTED_CANDIDATE_TAG",
+            "minimax-h3-lite-v1",
+            "minimax-h3-lite-v1-candidate",
+            "inputs.profile == 'lite'",
+        ):
+            self.assertIn(needle, workflow)
+        self.assertIn("bash /opt/h3/boot.sh onstart", self.read("WORKFLOWS.md"))
+        self.assertIn("exec /opt/h3/boot.sh", self.read("start.sh"))
+
+
 class BuildAssetTest(unittest.TestCase):
     """The Dockerfiles, boot script and workflow must keep the hard contracts."""
 
@@ -1594,7 +2035,8 @@ class BuildAssetTest(unittest.TestCase):
         self.assertNotIn("civitai", text)
         for asset in (
             "COPY build/video-gen-2-minimax-h3/boot.sh /opt/h3/boot.sh",
-            "COPY build/video-gen-2-minimax-h3/preflight.py /opt/h3/preflight.py",
+            "COPY build/video-gen-2-minimax-h3/preflight.py "
+            "build/video-gen-2-minimax-h3/h3_profile.py /opt/h3/",
             "COPY build/video-gen-2-minimax-h3/validate_workflows.py "
             "/opt/h3/validate_workflows.py",
             "COPY build/video-gen-2-minimax-h3/verify_weights.py "
@@ -1607,6 +2049,10 @@ class BuildAssetTest(unittest.TestCase):
             "/opt/h3/WORKFLOWS.md",
         ):
             self.assertIn(asset, text)
+        self.assertIn("ARG H3_PROFILE=full", text)
+        self.assertIn("LABEL dev.slaid098.minimax-h3.profile=\"$H3_PROFILE\"", text)
+        self.assertIn("> /opt/h3/profile", text)
+        self.assertIn("--profile \"$H3_PROFILE\" --require-marker", text)
         self.assertIn("/workspace/ComfyUI/models/loras", text)
         self.assertNotIn("video_minimax_h3_t2v.json", text)
         self.assertNotIn("video_minimax_h3_i2v.json", text)
@@ -1673,10 +2119,11 @@ class BuildAssetTest(unittest.TestCase):
             'f"/users/{OWNER}/packages/container/{PACKAGE}/versions"', text
         )
         self.assertIn('PAGE_SIZE = 100', text)
-        self.assertIn("TEMP_TAGS = (", text)
+        self.assertIn("--profile", text)
+        self.assertIn("h3_profile.resolve_profile", text)
         self.assertIn("--only-tag", text)
-        for tag in cleanup.TEMP_TAGS:
-            self.assertIn(f'"{tag}"', text)
+        self.assertEqual(cleanup.TEMP_TAGS, h3_profile.profile("full").temp_tags)
+        self.assertEqual(cleanup.FINAL_TAG, "minimax-h3-v1")
 
     def workflow_sections(self):
         """Split the jobs block into per-job text without a YAML dependency."""
@@ -1786,11 +2233,10 @@ class BuildAssetTest(unittest.TestCase):
     def test_build_publishes_only_a_candidate_and_never_pulls_it(self):
         _text, sections = self.workflow_sections()
         build = sections["build"]
-        self.assertIn("minimax-h3-v1-candidate", build)
+        self.assertIn("$CANDIDATE_TAG", build)
         self.assertIn("--check-only", build)
         self.assertIn("Merge candidate manifest", build)
         self.assertIn("CANDIDATE_IMAGE", build)
-        self.assertIn("minimax-h3-v1-candidate", build)
         self.assertNotIn("docker pull", build)
         self.assertNotIn("docker run", build)
 
@@ -1799,7 +2245,8 @@ class BuildAssetTest(unittest.TestCase):
         steps = self.steps_of(sections["verify-candidate"])
         stream = steps["Stream candidate weight layers"]
         self.assertIn("verify_published.py", stream)
-        self.assertIn("--target-tag minimax-h3-v1-candidate", stream)
+        self.assertIn('--profile "$PROFILE"', stream)
+        self.assertIn('--target-tag "$CANDIDATE_TAG"', stream)
         self.assertIn("--expected-digest", stream)
         self.assertIn("GHCR_PAT", stream)
         pull = steps["Pull only the runtime image"]
@@ -1819,15 +2266,18 @@ class BuildAssetTest(unittest.TestCase):
             for needle in ("--gpus", "VAEDecodeAudio("):
                 self.assertNotIn(needle, steps[name])
         registration = steps["Offline node registration check"]
-        self.assertIn("/opt/h3/preflight.py --skip-models", registration)
+        self.assertIn(
+            "/opt/h3/preflight.py \\\n            --profile \"$PROFILE\" --skip-models",
+            registration,
+        )
         self.assertIn("/opt/h3/validate_workflows.py", registration)
-        self.assertIn("--skip-filenames", registration)
+        self.assertIn('--profile "$PROFILE" --skip-filenames', registration)
 
     def test_promotion_deletes_the_candidate_then_moves_the_tag(self):
         _text, sections = self.workflow_sections()
         steps = self.steps_of(sections["promote"])
         delete = steps["Delete the candidate version"]
-        self.assertIn("--only-tag minimax-h3-v1-candidate", delete)
+        self.assertIn('--only-tag "$CANDIDATE_TAG"', delete)
         self.assertIn("GH_TOKEN: ${{ github.token }}", delete)
         promote = steps["Promote the verified manifest"]
         self.assertIn("--promote", promote)
@@ -1919,7 +2369,7 @@ class BuildAssetTest(unittest.TestCase):
         regroup = build["Rebuild weight groups from the published image"]
         self.assertIn("inputs.runtime_only", regroup)
         self.assertIn("regroup_published.py", regroup)
-        self.assertIn("--source-tag minimax-h3-v1", regroup)
+        self.assertIn('--source-tag "$FINAL_TAG"', regroup)
         self.assertIn("--source-digest", regroup)
         self.assertNotIn("docker build", regroup)
 
@@ -1943,7 +2393,7 @@ class BuildAssetTest(unittest.TestCase):
         self.assertIn(
             "promote_digest needs verify_published=true", validation
         )
-        self.assertIn("target_tag=minimax-h3-v1-candidate", validation)
+        self.assertIn("target_tag=$EXPECTED_CANDIDATE_TAG", validation)
         self.assertIn("expected_final_digest must equal promote_digest",
                       validation)
         job = sections["promote-verified"]
@@ -1958,9 +2408,9 @@ class BuildAssetTest(unittest.TestCase):
         self.assertIn("--expected-target-digest", resolve)
         promote = steps["Promote the verified manifest"]
         self.assertIn("--promote", promote)
-        self.assertIn('--target-tag minimax-h3-v1', promote)
+        self.assertIn('--target-tag "$FINAL_TAG"', promote)
         self.assertIn('--expected-target-digest "$PROMOTE_DIGEST"', promote)
-        self.assertIn("--only-tag minimax-h3-v1-candidate",
+        self.assertIn('--only-tag "$CANDIDATE_TAG"',
                       steps["Delete the candidate version"])
         self.assertIn("--require-final",
                       steps["Delete temporary package versions"])

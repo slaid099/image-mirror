@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""Rebuild the five weight-group manifests from an already-published image.
+"""Rebuild the selected profile's weight-group manifests from a published image.
 
-A runtime-only rebuild changes no weight bytes: the twelve weight layers of the
-published ``minimax-h3-v1`` are still live in the registry, but the temporary
-group tags were deleted after the previous promotion, so the merge has nothing
-to resolve them from. This helper slices the last twelve layer descriptors,
-diff_ids and history entries of the published manifest back into the five
-groups (fl2va 3, ref2va 3, te 4, vae 1, loras 1), uploads only the small group
-configs and publishes the group manifests under the usual temporary tags.
+A runtime-only rebuild changes no weight bytes: the weight layers of the
+published image are still live in the registry, but the temporary group tags
+were deleted after the previous promotion, so the merge has nothing to resolve
+them from. This helper slices the last weight layers of the published manifest
+back into the profile's groups (Full: fl2va 3, ref2va 3, te 4, vae 1, loras 1;
+Lite: fl2va 3, te 4, vae 1, loras 1), uploads only the small group configs and
+publishes the group manifests under the profile's temporary tags.
 
 Layer blobs are never uploaded: each one is already referenced by the published
 manifest, so ``require_blob`` only has to prove it is still there. The
 recomposed image is then checked by the normal streamed verification, which
 re-downloads and hashes every weight layer before the final tag moves.
+
+The profile comes from ``--profile`` (default ``full``) and must agree with the
+``dev.slaid098.minimax-h3.profile`` label of the source image. An image built
+before the label existed carries no label and stays recoverable through the
+``full`` default; a labelled image of the other profile fails closed, and so
+does an image whose layer counts match neither profile.
 """
 
 import argparse
@@ -21,22 +27,41 @@ import json
 import os
 import sys
 
+import h3_profile
 import merge_minimax_h3 as merge_mod
 from merge_minimax_h3 import group_specs
 
 merge = merge_mod.merge
 
 
-def group_slices(manifest, config):
-    """Split the published weight layers into the five groups, in order."""
+def source_contract(config, profile=None):
+    """Return the profile whose label the source image carries.
+
+    ``profile`` is the requested name. A labelled image must match it; an
+    unlabelled image is the backward-compatible Full case and is accepted only
+    because the repository default is Full.
+    """
+    labels = (config.get("config") or {}).get("Labels") or {}
+    if isinstance(profile, h3_profile.Profile):
+        selection = profile
+    else:
+        selection = h3_profile.resolve_profile(profile, require_marker=False)
+    return h3_profile.require_matching_label(
+        labels.get(h3_profile.PROFILE_LABEL), selection
+    )
+
+
+def group_slices(manifest, config, profile=None):
+    """Split the published weight layers into the profile's groups, in order."""
     layers = manifest.get("layers")
     if not isinstance(layers, list):
         raise RuntimeError("source manifest has no layer list")
+    selected = source_contract(config, profile)
     total = len(layers)
-    if total != merge_mod.EXPECTED_TOTAL_LAYERS:
+    if total != selected.total_layers:
         raise RuntimeError(
             f"source manifest has {total} layers, "
-            f"expected {merge_mod.EXPECTED_TOTAL_LAYERS}"
+            f"expected {selected.total_layers} for {selected.name}"
         )
     rootfs = config.get("rootfs") or {}
     diff_ids = rootfs.get("diff_ids")
@@ -45,15 +70,16 @@ def group_slices(manifest, config):
         raise RuntimeError("source config diff_ids do not match its layers")
     if len(history) != total:
         raise RuntimeError("source config history does not match its layers")
-    weight_layers = sum(spec.layers for spec in group_specs())
-    if weight_layers != merge_mod.EXPECTED_WEIGHT_LAYERS:
+    specs = group_specs(selected)
+    weight_layers = sum(spec.layers for spec in specs)
+    if weight_layers != selected.weight_layers:
         raise RuntimeError(
             f"group specs describe {weight_layers} weight layers, "
-            f"expected {merge_mod.EXPECTED_WEIGHT_LAYERS}"
+            f"expected {selected.weight_layers} for {selected.name}"
         )
     offset = total - weight_layers
     slices = []
-    for spec in group_specs():
+    for spec in specs:
         end = offset + spec.layers
         slices.append((
             spec,
@@ -105,12 +131,13 @@ def group_document(spec, layers, diff_ids, history):
     return manifest, config_bytes, digest
 
 
-def publish_groups(registry, source_digest, check_only=False):
-    """Republish the five weight groups from one published manifest."""
+def publish_groups(registry, source_digest, check_only=False, profile=None):
+    """Republish the selected profile's weight groups from one manifest."""
     merge_mod.require_digest(source_digest, "source")
     manifest = registry.manifest(source_digest)
     config = registry.config(manifest)
-    slices = group_slices(manifest, config)
+    selected = source_contract(config, profile)
+    slices = group_slices(manifest, config, selected)
     groups = {}
     documents = []
     for spec, layers, diff_ids, history in slices:
@@ -144,9 +171,10 @@ def publish_groups(registry, source_digest, check_only=False):
                 )
     print(json.dumps({
         "source_digest": source_digest,
+        "profile": selected.name,
         "groups": groups,
-        "tags": {spec.key: spec.tag for spec in group_specs()},
-        "weight_layers": sum(spec.layers for spec in group_specs()),
+        "tags": {spec.key: spec.tag for spec in group_specs(selected)},
+        "weight_layers": sum(spec.layers for spec in group_specs(selected)),
         "published": not check_only,
     }, sort_keys=True), flush=True)
     return groups
@@ -156,7 +184,14 @@ def main():
     """Resolve the source manifest and republish its weight groups."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--repository", default="slaid099/video-gen-2")
-    parser.add_argument("--source-tag", default="minimax-h3-v1")
+    parser.add_argument(
+        "--profile", default=None,
+        help="image profile to regroup (default: full)",
+    )
+    parser.add_argument(
+        "--source-tag", default=None,
+        help="published image tag (default: the profile's final tag)",
+    )
     parser.add_argument(
         "--source-digest", default=None,
         help="pin the source manifest; the tag must still point at it",
@@ -169,6 +204,15 @@ def main():
     password = os.environ.get("GHCR_PAT")
     if not password:
         raise SystemExit("GHCR_PAT is required for registry access")
+    try:
+        selected = h3_profile.resolve_profile(
+            args.profile, require_marker=False
+        )
+        if args.source_tag is None:
+            args.source_tag = selected.final_tag
+    except h3_profile.ProfileError as exc:
+        print(f"error: {exc}", file=sys.stderr, flush=True)
+        return 1
     registry = merge.Registry(
         "ghcr.io", args.repository, "slaid099", password
     )
@@ -184,7 +228,9 @@ def main():
                 f"{args.source_tag} now points to {current}, expected "
                 f"{args.source_digest}"
             )
-        publish_groups(registry, args.source_digest, args.check_only)
+        publish_groups(
+            registry, args.source_digest, args.check_only, selected
+        )
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr, flush=True)
         return 1

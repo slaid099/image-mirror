@@ -1,9 +1,13 @@
 # MiniMax H3 video workflows (API format)
 
-Nine API-format workflows live in `/opt/h3/workflows` inside the image and in
-`build/video-gen-2-minimax-h3/workflows/api/` in the repository. They are not
-UI documents: each one is a `class_type`/`inputs` map that can be POSTed to
-ComfyUI's `/prompt` endpoint unchanged.
+Up to nine API-format workflows live in `/opt/h3/workflows` inside the image.
+In the repository the six shared T2V/I2V presets are in
+`build/video-gen-2-minimax-h3/workflows/api/` and the three R2V presets are in
+`build/video-gen-2-minimax-h3/workflows/api-r2v/`, each file existing exactly
+once. The `full` profile bakes all nine; the `lite` profile bakes the six
+common ones and has no R2V workflow or ref2v weights. All are not UI documents:
+each one is a `class_type`/`inputs` map that can be POSTed to ComfyUI's
+`/prompt` endpoint unchanged.
 
 ## Presets
 
@@ -18,6 +22,8 @@ ComfyUI's `/prompt` endpoint unchanged.
 | `video_minimax_h3_r2v_20.json` | reference image | 20 | none | 1344x768 | 124 |
 | `video_minimax_h3_r2v_8.json` | reference image | 8 | ref2v 8-step 768p | 544x960 | 124 |
 | `video_minimax_h3_r2v_4.json` | reference image | 4 | ref2v 4-step v0.1 | 768x1344 | 124 |
+
+The three `r2v_*` presets ship in the `full` profile only.
 
 The 20-step presets are the 1344x768 audio baseline: `res_multistep` with the
 `simple` scheduler, 20 steps, native audio. The 8-step presets keep the proven
@@ -102,7 +108,12 @@ idempotent: when 8188 already answers it only runs the preflight. The plain
 ## Offline checks
 
 ```bash
-/start.sh verify                       # weights + composition, no GPU
-bash /opt/h3/boot.sh preflight         # live node and model schema
-python3 /opt/h3/validate_workflows.py  # workflows against /object_info
+/start.sh verify                              # weights + composition, no GPU
+bash /opt/h3/boot.sh preflight                # live node and model schema
+python3 /opt/h3/validate_workflows.py         # workflows against /object_info
+python3 /opt/h3/validate_workflows.py --profile lite   # outside the image
 ```
+
+Inside the image every helper reads `/opt/h3/profile`, so no flag is needed.
+`--profile full|lite` exists only for checks run against a checkout or a
+mounted directory, and it fails closed when it contradicts the baked marker.
