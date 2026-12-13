@@ -35,7 +35,7 @@ import merge_minimax_h3 as merge_mod
 import verify_weights
 
 CHUNK_SIZE = 8 * 1024 * 1024
-EXPECTED_TOTAL_LAYERS = 31
+EXPECTED_TOTAL_LAYERS = 33
 EXPECTED_WEIGHT_LAYERS = 12
 MODEL_PREFIX = "workspace/ComfyUI/models/"
 

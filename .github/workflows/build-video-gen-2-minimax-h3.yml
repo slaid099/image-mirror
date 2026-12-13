@@ -19,6 +19,10 @@ on:
         description: Published tag for verify_published
         type: string
         default: minimax-h3-v1
+      promote_digest:
+        description: Promote this verified candidate digest (requires verify_published and target_tag=minimax-h3-v1-candidate)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -60,6 +64,37 @@ jobs:
           set -euo pipefail
           if ! [[ "$EXPECTED_FINAL_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "::error::expected_final_digest must be sha256:<64 lowercase hex>"
+            exit 1
+          fi
+
+      - name: Validate the promote request
+        if: ${{ inputs.promote_digest != '' }}
+        env:
+          PROMOTE_DIGEST: ${{ inputs.promote_digest }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+          EXPECTED_FINAL_DIGEST: ${{ inputs.expected_final_digest }}
+          VERIFY_PUBLISHED: ${{ inputs.verify_published }}
+          CLEANUP_ONLY: ${{ inputs.cleanup_only }}
+        run: |
+          set -euo pipefail
+          if [ "$VERIFY_PUBLISHED" != "true" ]; then
+            echo "::error::promote_digest needs verify_published=true so the tag moves only after the streamed check"
+            exit 1
+          fi
+          if [ "$CLEANUP_ONLY" = "true" ]; then
+            echo "::error::promote_digest and cleanup_only are mutually exclusive"
+            exit 1
+          fi
+          if [ "$TARGET_TAG" != "minimax-h3-v1-candidate" ]; then
+            echo "::error::promote_digest needs target_tag=minimax-h3-v1-candidate"
+            exit 1
+          fi
+          if [ "$EXPECTED_FINAL_DIGEST" != "$PROMOTE_DIGEST" ]; then
+            echo "::error::expected_final_digest must equal promote_digest"
+            exit 1
+          fi
+          if ! [[ "$PROMOTE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::promote_digest must be sha256:<64 lowercase hex>"
             exit 1
           fi
 
@@ -801,6 +836,189 @@ jobs:
             echo "- Read-only verification: no build, push, merge or package deletion."
             echo "- The target image was not pulled; its weight layers were streamed, verified and extracted."
             echo "- Only the runtime image was pulled; streamed weights were mounted read-only at /workspace/ComfyUI/models."
+            echo "- CPU and offline validation only."
+            echo "- GPU end-to-end generation, VRAM, audio/video decode and quality were not tested."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  promote-verified:
+    name: Promote the verified candidate digest
+    needs: [validate-inputs, verify-published]
+    if: ${{ !inputs.cleanup_only && inputs.promote_digest != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PROMOTE_DIGEST: ${{ inputs.promote_digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
+
+      - name: Login to GHCR
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+        run: |
+          set -euo pipefail
+          test -n "$GHCR_PAT"
+          printf '%s' "$GHCR_PAT" | docker login ghcr.io -u slaid099 --password-stdin
+
+      - name: Require the digest to be the current candidate
+        run: |
+          set -euo pipefail
+          current="$(docker buildx imagetools inspect \
+            --format '{{.Manifest.Digest}}' "$CANDIDATE_IMAGE")"
+          if [ "$current" != "$PROMOTE_DIGEST" ]; then
+            echo "::error::$CANDIDATE_IMAGE is $current, not the verified $PROMOTE_DIGEST"
+            exit 1
+          fi
+
+      - name: Snapshot unrelated tag digest
+        run: |
+          set -euo pipefail
+          if ! docker buildx imagetools inspect --raw "$LTX_IMAGE" \
+            >/tmp/minimax-h3-ltx.json 2>/tmp/minimax-h3-ltx.err; then
+            echo "::error::$LTX_IMAGE must stay available but cannot be read"
+            cat /tmp/minimax-h3-ltx.err
+            exit 1
+          fi
+          sha256sum /tmp/minimax-h3-ltx.json | cut -d' ' -f1 \
+            >/tmp/minimax-h3-ltx.sha256
+
+      - name: Resolve the pinned group digests
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+        run: |
+          set -euo pipefail
+          python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
+            --repository slaid099/video-gen-2 \
+            --target-tag minimax-h3-v1-candidate \
+            --expected-target-digest "$PROMOTE_DIGEST" \
+            --verify-published >/tmp/minimax-h3-candidate.json
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          summary = json.loads(
+              Path("/tmp/minimax-h3-candidate.json").read_text().strip()
+          )
+          assert summary["target_digest"] == os.environ["PROMOTE_DIGEST"], summary
+          assert summary["verified"] is True, summary
+          lines = [f"RUNTIME_DIGEST={summary['runtime_digest']}"]
+          for name, digest in summary["groups"].items():
+              lines.append(f"{name.upper()}_DIGEST={digest}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              handle.write("\n".join(lines) + "\n")
+          print("resolved", " ".join(lines))
+          PY
+
+      - name: Delete the candidate version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --only-tag minimax-h3-v1-candidate
+
+      - name: Promote the verified manifest
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+        run: |
+          set -euo pipefail
+          python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
+            --repository slaid099/video-gen-2 \
+            --runtime-tag minimax-h3-runtime \
+            --runtime-digest "$RUNTIME_DIGEST" \
+            --fl2va-tag minimax-h3-fl2va \
+            --fl2va-digest "$FL2VA_DIGEST" \
+            --ref2va-tag minimax-h3-ref2va \
+            --ref2va-digest "$REF2VA_DIGEST" \
+            --te-tag minimax-h3-te \
+            --te-digest "$TE_DIGEST" \
+            --vae-tag minimax-h3-vae \
+            --vae-digest "$VAE_DIGEST" \
+            --loras-tag minimax-h3-loras \
+            --loras-digest "$LORAS_DIGEST" \
+            --target-tag minimax-h3-v1 \
+            --expected-target-digest "$PROMOTE_DIGEST" \
+            --promote
+
+      - name: Confirm the promoted digest
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect \
+            --format '{{.Manifest.Digest}}' "$FINAL_IMAGE")"
+          if [ "$digest" != "$PROMOTE_DIGEST" ]; then
+            echo "::error::$FINAL_IMAGE is $digest, expected the verified $PROMOTE_DIGEST"
+            exit 1
+          fi
+          echo "minimax-h3-v1 now points at the verified manifest $digest"
+
+      - name: Delete temporary package versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --require-final | tee /tmp/minimax-h3-cleanup.json
+
+      - name: Confirm final state and unrelated tag
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "$FINAL_IMAGE"
+          for reference in \
+            ghcr.io/slaid099/video-gen-2:minimax-h3-runtime \
+            ghcr.io/slaid099/video-gen-2:minimax-h3-fl2va \
+            ghcr.io/slaid099/video-gen-2:minimax-h3-ref2va \
+            ghcr.io/slaid099/video-gen-2:minimax-h3-te \
+            ghcr.io/slaid099/video-gen-2:minimax-h3-vae \
+            ghcr.io/slaid099/video-gen-2:minimax-h3-loras \
+            ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate; do
+            if docker buildx imagetools inspect "$reference" >/dev/null 2>&1; then
+              echo "::error::$reference still resolves after cleanup"
+              exit 1
+            fi
+          done
+          if docker buildx imagetools inspect ghcr.io/slaid099/video-gen-2:latest \
+            >/dev/null 2>&1; then
+            echo "::error::video-gen-2:latest must stay absent"
+            exit 1
+          fi
+          docker buildx imagetools inspect --raw "$LTX_IMAGE" \
+            >/tmp/minimax-h3-ltx.current.json
+          current="$(sha256sum /tmp/minimax-h3-ltx.current.json | cut -d' ' -f1)"
+          previous="$(cat /tmp/minimax-h3-ltx.sha256)"
+          if [ "$current" != "$previous" ]; then
+            echo "::error::ltx-2.5 digest changed during promotion"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          summary = json.loads(Path("/tmp/minimax-h3-cleanup.json").read_text().strip().splitlines()[-1])
+          assert summary["verified"] is True, summary
+          assert summary["final_present"] is True, summary
+          assert summary["final_digest"], summary
+          print("Cleanup summary is verified:", summary["final_digest"])
+          PY
+          echo "Final image, ltx-2.5 and cleanup state confirmed"
+
+      - name: Report promotion scope
+        if: always()
+        run: |
+          {
+            echo "## video-gen-2:minimax-h3-v1 promotion of a verified candidate"
+            echo ""
+            echo "- The candidate manifest was streamed and verified in the previous job."
+            echo "- The tag moved only onto the digest that verification accepted."
+            echo "- The final image was not pulled on the runner."
             echo "- CPU and offline validation only."
             echo "- GPU end-to-end generation, VRAM, audio/video decode and quality were not tested."
           } >>"$GITHUB_STEP_SUMMARY"

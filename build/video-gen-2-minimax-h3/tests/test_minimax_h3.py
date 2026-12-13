@@ -866,11 +866,11 @@ class VerifyPublishedManifestTest(unittest.TestCase):
     """Recovery verification must be read-only and exact."""
 
     def published_registry(self):
-        """Return a published fake with 19 runtime and 12 weight layers."""
+        """Return a published fake with 21 runtime and 12 weight layers."""
         registry = FakeRegistry()
         args = merge_args()
         registry.add_image(
-            args.runtime_tag, (512_345_678,) * 18, base_size=5
+            args.runtime_tag, (512_345_678,) * 20, base_size=5
         )
         registry.add_image(args.fl2va_tag, FL2VA_LAYERS)
         registry.add_image(args.ref2va_tag, FL2VA_LAYERS)
@@ -902,10 +902,10 @@ class VerifyPublishedManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "expected"):
             merge_mod.verify_published(registry, args)
 
-    def test_verify_published_rejects_a_non_31_layer_manifest(self):
+    def test_verify_published_rejects_a_non_33_layer_manifest(self):
         registry, args = fake_registry()
         merge_mod.merge_minimax(registry, args)
-        with self.assertRaisesRegex(RuntimeError, "expected 31"):
+        with self.assertRaisesRegex(RuntimeError, "expected 33"):
             merge_mod.verify_published(registry, args)
 
     def test_resolve_digests_pins_missing_groups_from_tags(self):
@@ -1721,6 +1721,38 @@ class BuildAssetTest(unittest.TestCase):
         self.assertIn("attempts=3", text)
         self.assertIn("--provenance=false --sbom=false --push", text)
         subprocess.run(["bash", "-n", str(helper)], check=True)
+
+    def test_promote_only_path_reruns_the_verification_first(self):
+        text, sections = self.workflow_sections()
+        self.assertIn("promote_digest:", text[:text.index("permissions:")])
+        validation = sections["validate-inputs"]
+        self.assertIn("Validate the promote request", validation)
+        self.assertIn(
+            "promote_digest needs verify_published=true", validation
+        )
+        self.assertIn("target_tag=minimax-h3-v1-candidate", validation)
+        self.assertIn("expected_final_digest must equal promote_digest",
+                      validation)
+        job = sections["promote-verified"]
+        self.assertIn("needs: [validate-inputs, verify-published]", job)
+        self.assertIn("inputs.promote_digest != ''", job)
+        steps = self.steps_of(job)
+        guard = steps["Require the digest to be the current candidate"]
+        self.assertIn("CANDIDATE_IMAGE", guard)
+        self.assertIn("PROMOTE_DIGEST", guard)
+        resolve = steps["Resolve the pinned group digests"]
+        self.assertIn("--verify-published", resolve)
+        self.assertIn("--expected-target-digest", resolve)
+        promote = steps["Promote the verified manifest"]
+        self.assertIn("--promote", promote)
+        self.assertIn('--target-tag minimax-h3-v1', promote)
+        self.assertIn('--expected-target-digest "$PROMOTE_DIGEST"', promote)
+        self.assertIn("--only-tag minimax-h3-v1-candidate",
+                      steps["Delete the candidate version"])
+        self.assertIn("--require-final",
+                      steps["Delete temporary package versions"])
+        self.assertNotIn("docker pull", job)
+        self.assertNotIn("buildx build", job)
 
     def test_workflow_adds_the_verify_published_recovery_path(self):
         text, sections = self.workflow_sections()

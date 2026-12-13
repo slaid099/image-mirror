@@ -27,7 +27,7 @@ merge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(merge)
 
 DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
-EXPECTED_TOTAL_LAYERS = 31
+EXPECTED_TOTAL_LAYERS = 33
 EXPECTED_WEIGHT_LAYERS = 12
 
 GroupSpec = namedtuple("GroupSpec", "key tag layers")
@@ -424,7 +424,7 @@ def verify_published(registry, args):
     from the image labels, or from the temporary tags for an older manifest)
     but every group is still re-read and pinned. The final manifest must match
     the recomposed runtime plus weight groups, the exact expected target digest
-    when one is given, and the 31/12 layer contract.
+    when one is given, and the 33/12 layer contract.
     """
     document, digest, manifest = _matching_target(registry, args)
     expected = getattr(args, "expected_target_digest", None)

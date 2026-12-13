@@ -284,7 +284,7 @@ class FakeRegistry:
     host = "ghcr.io"
     repository = "slaid099/video-gen-2"
 
-    def __init__(self, layers=31):
+    def __init__(self, layers=33):
         self.digest = sha_bytes(b"manifest")
         self.tags = {"minimax-h3-v1": self.digest}
         self.layer_list = [
@@ -321,11 +321,11 @@ class FakeRegistry:
 class PublishedManifestTest(unittest.TestCase):
     """The published tag must resolve to the exact expected shape."""
 
-    def test_accepts_exactly_thirty_one_layers_and_twelve_weights(self):
+    def test_accepts_the_runtime_plus_weight_layer_count(self):
         published = verify_published.load_published(
             FakeRegistry(), "minimax-h3-v1"
         )
-        self.assertEqual(published.total_layers, 31)
+        self.assertEqual(published.total_layers, 33)
         self.assertEqual(len(published.layers), 12)
         self.assertEqual(len(published.diff_ids), 12)
 
@@ -337,11 +337,11 @@ class PublishedManifestTest(unittest.TestCase):
                 FakeRegistry(), "minimax-h3-v1", VALID_DIGEST
             )
 
-    def test_rejects_a_manifest_without_thirty_one_layers(self):
+    def test_rejects_a_manifest_with_a_different_layer_count(self):
         with self.assertRaisesRegex(
-            verify_published.VerificationError, "expected 31"
+            verify_published.VerificationError, "expected 33"
         ):
-            verify_published.load_published(FakeRegistry(layers=30),
+            verify_published.load_published(FakeRegistry(layers=32),
                                             "minimax-h3-v1")
 
     def test_rejects_a_diff_id_count_that_does_not_match(self):
