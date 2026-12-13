@@ -192,60 +192,48 @@ jobs:
       - name: Build and push runtime
         run: |
           set -euo pipefail
-          docker buildx build --platform linux/amd64 \
-            --provenance=false --sbom=false --push \
-            -t "$RUNTIME_IMAGE" \
-            -f build/video-gen-2-minimax-h3/Dockerfile .
+          bash build/video-gen-2-minimax-h3/push_image.sh \
+            "$RUNTIME_IMAGE" build/video-gen-2-minimax-h3/Dockerfile
           docker buildx prune -af
           docker buildx imagetools inspect "$RUNTIME_IMAGE"
 
       - name: Build and push fl2va weights
         run: |
           set -euo pipefail
-          docker buildx build --platform linux/amd64 \
-            --provenance=false --sbom=false --push \
-            -t "$FL2VA_IMAGE" \
-            -f build/video-gen-2-minimax-h3/Dockerfile.fl2va .
+          bash build/video-gen-2-minimax-h3/push_image.sh \
+            "$FL2VA_IMAGE" build/video-gen-2-minimax-h3/Dockerfile.fl2va
           docker buildx prune -af
           docker buildx imagetools inspect "$FL2VA_IMAGE"
 
       - name: Build and push ref2va weights
         run: |
           set -euo pipefail
-          docker buildx build --platform linux/amd64 \
-            --provenance=false --sbom=false --push \
-            -t "$REF2VA_IMAGE" \
-            -f build/video-gen-2-minimax-h3/Dockerfile.ref2va .
+          bash build/video-gen-2-minimax-h3/push_image.sh \
+            "$REF2VA_IMAGE" build/video-gen-2-minimax-h3/Dockerfile.ref2va
           docker buildx prune -af
           docker buildx imagetools inspect "$REF2VA_IMAGE"
 
       - name: Build and push text encoder weights
         run: |
           set -euo pipefail
-          docker buildx build --platform linux/amd64 \
-            --provenance=false --sbom=false --push \
-            -t "$TE_IMAGE" \
-            -f build/video-gen-2-minimax-h3/Dockerfile.text-encoder .
+          bash build/video-gen-2-minimax-h3/push_image.sh \
+            "$TE_IMAGE" build/video-gen-2-minimax-h3/Dockerfile.text-encoder
           docker buildx prune -af
           docker buildx imagetools inspect "$TE_IMAGE"
 
       - name: Build and push VAE weights
         run: |
           set -euo pipefail
-          docker buildx build --platform linux/amd64 \
-            --provenance=false --sbom=false --push \
-            -t "$VAE_IMAGE" \
-            -f build/video-gen-2-minimax-h3/Dockerfile.vae .
+          bash build/video-gen-2-minimax-h3/push_image.sh \
+            "$VAE_IMAGE" build/video-gen-2-minimax-h3/Dockerfile.vae
           docker buildx prune -af
           docker buildx imagetools inspect "$VAE_IMAGE"
 
       - name: Build and push turbo LoRAs
         run: |
           set -euo pipefail
-          docker buildx build --platform linux/amd64 \
-            --provenance=false --sbom=false --push \
-            -t "$LORAS_IMAGE" \
-            -f build/video-gen-2-minimax-h3/Dockerfile.loras .
+          bash build/video-gen-2-minimax-h3/push_image.sh \
+            "$LORAS_IMAGE" build/video-gen-2-minimax-h3/Dockerfile.loras
           docker buildx prune -af
           docker buildx imagetools inspect "$LORAS_IMAGE"
 

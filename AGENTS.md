@@ -151,9 +151,10 @@ slaid099/image-mirror/
 │       ├── validate_workflows.py      # Workflow docs vs live node schema
 │       ├── verify_weights.py          # Size/SHA gate and part join
 │       ├── verify_image.py            # Static composition + workflow contract
-│       ├── verify_published.py        # Stream published weight layers
+│       ├── verify_published.py         # Stream published weight layers
 │       ├── merge_minimax_h3.py        # OCI merge, check, promote, re-verify
 │       ├── cleanup_package_versions.py
+│       ├── push_image.sh              # Build+push one group with a retry
 │       ├── WORKFLOWS.md               # Node contract for users
 │       ├── workflows/api/             # Nine API-format presets
 │       └── tests/                     # Offline unittest suite

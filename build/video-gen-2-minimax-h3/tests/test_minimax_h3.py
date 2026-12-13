@@ -1689,6 +1689,39 @@ class BuildAssetTest(unittest.TestCase):
         self.assertIn("latest must stay absent", final)
         self.assertNotIn("docker pull", sections["promote"])
 
+    def test_every_group_push_uses_the_bounded_retry(self):
+        """A transient GHCR 400 must not throw away a 40-minute build."""
+        _text, sections = self.workflow_sections()
+        steps = self.steps_of(sections["build"])
+        pairs = {
+            "Build and push runtime": ("$RUNTIME_IMAGE", "Dockerfile"),
+            "Build and push fl2va weights": (
+                "$FL2VA_IMAGE", "Dockerfile.fl2va",
+            ),
+            "Build and push ref2va weights": (
+                "$REF2VA_IMAGE", "Dockerfile.ref2va",
+            ),
+            "Build and push text encoder weights": (
+                "$TE_IMAGE", "Dockerfile.text-encoder",
+            ),
+            "Build and push VAE weights": ("$VAE_IMAGE", "Dockerfile.vae"),
+            "Build and push turbo LoRAs": (
+                "$LORAS_IMAGE", "Dockerfile.loras",
+            ),
+        }
+        for name, (image, dockerfile) in pairs.items():
+            self.assertIn("push_image.sh", steps[name])
+            self.assertIn(image, steps[name])
+            self.assertIn(
+                f"build/video-gen-2-minimax-h3/{dockerfile}", steps[name]
+            )
+            self.assertNotIn("buildx build", steps[name])
+        helper = BUILD_DIR / "push_image.sh"
+        text = helper.read_text()
+        self.assertIn("attempts=3", text)
+        self.assertIn("--provenance=false --sbom=false --push", text)
+        subprocess.run(["bash", "-n", str(helper)], check=True)
+
     def test_workflow_adds_the_verify_published_recovery_path(self):
         text, sections = self.workflow_sections()
         inputs = text[:text.index("permissions:")]
