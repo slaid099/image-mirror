@@ -170,10 +170,15 @@ slaid099/image-mirror/
 ## video-gen-2: MiniMax H3 universal (T2V / I2V / R2V + audio)
 
 One image, `ghcr.io/slaid099/video-gen-2:minimax-h3-v1`, built by
-`build-video-gen-2-minimax-h3.yml`. No `latest` tag. The last known-good
-manifest is `sha256:463929b37e1661a491a9a9a5ea1a221223c3625a314bcc7fac6741389dcf1eb2`
-(pull by digest to roll back).
+`build-video-gen-2-minimax-h3.yml`. No `latest` tag. The current manifest is
+`sha256:ee433771250008e3942025495fe94502f6ebb41d68d7115ce14442df59074d22`.
+The previous one,
+`sha256:463929b37e1661a491a9a9a5ea1a221223c3625a314bcc7fac6741389dcf1eb2`,
+is untagged and stays pullable by digest for rollback.
 
+- The merged manifest has 33 layers: 21 runtime layers plus the 12 weight
+  layers. The 21 is the runtime image as built (19 base plus the H3 scripts
+  and the ComfyUI fixups), not a fixed number to guess.
 - Runtime: `pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime`, ComfyUI
   `d7ccaa84794dd08136aaa27cb9ca005f64444fa9` (v0.47.4), torch 2.9.1+cu128,
   `comfy-kitchen==0.2.42`, `comfy-aimdo==0.6.0`, `av>=17.1.0`, int8 CLIP.
@@ -196,6 +201,19 @@ delete the candidate version and `merge_minimax_h3.py --promote` the verified
 digest onto `minimax-h3-v1`. The old version becomes untagged and stays
 pullable by digest for rollback. `minimax-h3-v1-candidate` and every group tag
 are deleted afterwards.
+
+- GHCR keeps a deleted tag resolving for as long as the manifest it pointed at
+  is still referenced, so `docker buildx imagetools inspect` cannot prove a
+  temporary tag is gone. Cleanup is confirmed through the package versions API
+  (`cleanup_package_versions.py --require-final` asserts the final state).
+- Recovery without a rebuild: dispatch with `verify_published=true`,
+  `target_tag=minimax-h3-v1-candidate`, and `expected_final_digest` plus
+  `promote_digest` both set to the candidate manifest. The `verify-published`
+  job re-streams and verifies the candidate, and `promote-verified` deletes it,
+  promotes the digest and cleans up.
+- Each group is built and pushed by `push_image.sh` with three attempts,
+  because GHCR sometimes answers the final blob PUT of a multi-gigabyte layer
+  with 400 while the BuildKit cache still holds the layers.
 
 Local checks (no GPU, no Docker needed):
 
