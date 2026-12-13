@@ -172,10 +172,13 @@ slaid099/image-mirror/
 
 One image, `ghcr.io/slaid099/video-gen-2:minimax-h3-v1`, built by
 `build-video-gen-2-minimax-h3.yml`. No `latest` tag. The current manifest is
-`sha256:ee433771250008e3942025495fe94502f6ebb41d68d7115ce14442df59074d22`.
-The previous one,
+`sha256:77aab7f4b2a749a8eca60bd65933b970aad79fe8217e879a2ee6fd99e9ffff20`
+(the runtime-only rebuild that put the 20-step presets on the 1344×768 audio
+baseline). The ones before it,
+`sha256:ee433771250008e3942025495fe94502f6ebb41d68d7115ce14442df59074d22`
+and
 `sha256:463929b37e1661a491a9a9a5ea1a221223c3625a314bcc7fac6741389dcf1eb2`,
-is untagged and stays pullable by digest for rollback.
+are untagged and stay pullable by digest for rollback.
 
 - The merged manifest has 33 layers: 21 runtime layers plus the 12 weight
   layers. The 21 is the runtime image as built (19 base plus the H3 scripts
