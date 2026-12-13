@@ -6,7 +6,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
     HF_HUB_DISABLE_TELEMETRY=1 \
-    DO_NOT_TRACK=1
+    DO_NOT_TRACK=1 \
+    H3_WORKFLOWS=/opt/h3/workflows
 
 # 1. System dependencies and SSH.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -42,7 +43,7 @@ RUN git clone https://github.com/comfyanonymous/ComfyUI.git . \
     && uv pip install --system --break-system-packages -r requirements.txt \
     && uv pip install --system --break-system-packages \
         "comfy-kitchen==0.2.42" "comfy-aimdo==0.6.0" "av>=17.1.0" \
-    && python3 -c "import torch; assert torch.__version__.startswith('2.9.1+cu128'), torch.__version__"
+    && /opt/conda/bin/python3 -c "import torch; assert torch.__version__.startswith('2.9.1+cu128'), torch.__version__"
 
 # 5. Model directories only: the weights arrive as separate OCI layers appended
 # by merge_minimax_h3.py. ComfyUI's sample input image and output placeholder
@@ -50,26 +51,29 @@ RUN git clone https://github.com/comfyanonymous/ComfyUI.git . \
 RUN mkdir -p /workspace/ComfyUI/models/diffusion_models \
         /workspace/ComfyUI/models/text_encoders \
         /workspace/ComfyUI/models/vae \
-        /workspace/ComfyUI/user/default/workflows \
+        /workspace/ComfyUI/models/loras \
         /workspace/ComfyUI/input \
         /workspace/ComfyUI/output \
+        /opt/h3/workflows \
+        /var/log/h3 \
     && rm -rf /workspace/ComfyUI/input/* /workspace/ComfyUI/output/*
 
-# 6. Runtime assets: the three T2V/I2V/R2V workflows, the weight gate, the
-# static image checker and the start script. No prompts, no seeds, no scenes,
-# no reference images.
+# 6. Boot path and runtime assets: the explicit onstart/boot script, the
+# preflight and schema checks, the weight gate, the static image checker, the
+# nine API-format workflows and their node contract. No prompts, no seeds, no
+# scenes, no reference images.
 COPY build/video-gen-2-minimax-h3/start.sh /start.sh
-COPY build/video-gen-2-minimax-h3/verify_weights.py /usr/local/bin/verify_weights.py
-COPY build/video-gen-2-minimax-h3/verify_image.py /usr/local/bin/verify_image.py
-COPY build/video-gen-2-minimax-h3/workflows/video_minimax_h3_t2v.json \
-    /workspace/ComfyUI/user/default/workflows/video_minimax_h3_t2v.json
-COPY build/video-gen-2-minimax-h3/workflows/video_minimax_h3_i2v.json \
-    /workspace/ComfyUI/user/default/workflows/video_minimax_h3_i2v.json
-COPY build/video-gen-2-minimax-h3/workflows/video_minimax_h3_r2v.json \
-    /workspace/ComfyUI/user/default/workflows/video_minimax_h3_r2v.json
+COPY build/video-gen-2-minimax-h3/boot.sh /opt/h3/boot.sh
+COPY build/video-gen-2-minimax-h3/preflight.py /opt/h3/preflight.py
+COPY build/video-gen-2-minimax-h3/validate_workflows.py /opt/h3/validate_workflows.py
+COPY build/video-gen-2-minimax-h3/verify_weights.py /opt/h3/verify_weights.py
+COPY build/video-gen-2-minimax-h3/verify_image.py /opt/h3/verify_image.py
+COPY build/video-gen-2-minimax-h3/workflows/api/ /opt/h3/workflows/
+COPY build/video-gen-2-minimax-h3/WORKFLOWS.md /opt/h3/WORKFLOWS.md
 
-RUN chmod +x /start.sh \
-    && python3 -c "import glob, json; [json.load(open(path)) for path in glob.glob('/workspace/ComfyUI/user/default/workflows/*.json')]"
+RUN chmod +x /start.sh /opt/h3/boot.sh \
+    && /opt/conda/bin/python3 -c "import glob, json; [json.load(open(path)) for path in glob.glob('/opt/h3/workflows/*.json')]" \
+    && bash -n /start.sh && bash -n /opt/h3/boot.sh
 
 WORKDIR /workspace/ComfyUI
 EXPOSE 22 8188

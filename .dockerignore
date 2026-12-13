@@ -1,3 +1,4 @@
 .git
 .github
 **/*.md
+!build/video-gen-2-minimax-h3/WORKFLOWS.md

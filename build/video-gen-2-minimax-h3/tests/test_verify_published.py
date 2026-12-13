@@ -234,20 +234,20 @@ class CompressedSizeTest(unittest.TestCase):
 
 
 class WeightLayersTest(unittest.TestCase):
-    """The full eleven-layer contract is checked before streaming."""
+    """The full twelve-layer contract is checked before streaming."""
 
-    def eleven_files(self):
+    def twelve_files(self):
         contract = {}
         layers = []
-        for index in range(11):
+        for index in range(12):
             name = f"vae/model_{index}.safetensors"
             data = bytes([index]) * 32
             contract[name] = (len(data), hashlib.sha256(data).hexdigest(), None)
             layers.append(make_layer([(name, data)]))
         return contract, layers
 
-    def test_streams_exactly_eleven_layers(self):
-        contract, layers = self.eleven_files()
+    def test_streams_exactly_twelve_layers(self):
+        contract, layers = self.twelve_files()
         blobs = {layer[1]["digest"]: layer[0] for layer in layers}
 
         @contextmanager
@@ -262,12 +262,12 @@ class WeightLayersTest(unittest.TestCase):
                 tmp,
                 expected=contract,
             )
-        self.assertEqual(report["files"], 11)
+        self.assertEqual(report["files"], 12)
 
     def test_rejects_an_unexpected_weight_layer_count(self):
-        contract, layers = self.eleven_files()
+        contract, layers = self.twelve_files()
         with self.assertRaisesRegex(
-            verify_published.VerificationError, "11 weight layers"
+            verify_published.VerificationError, "12 weight layers"
         ):
             verify_published.verify_weight_layers(
                 [layer[1] for layer in layers[:-1]],
@@ -284,7 +284,7 @@ class FakeRegistry:
     host = "ghcr.io"
     repository = "slaid099/video-gen-2"
 
-    def __init__(self, layers=30):
+    def __init__(self, layers=31):
         self.digest = sha_bytes(b"manifest")
         self.tags = {"minimax-h3-v1": self.digest}
         self.layer_list = [
@@ -321,13 +321,13 @@ class FakeRegistry:
 class PublishedManifestTest(unittest.TestCase):
     """The published tag must resolve to the exact expected shape."""
 
-    def test_accepts_exactly_thirty_layers_and_eleven_weights(self):
+    def test_accepts_exactly_thirty_one_layers_and_twelve_weights(self):
         published = verify_published.load_published(
             FakeRegistry(), "minimax-h3-v1"
         )
-        self.assertEqual(published.total_layers, 30)
-        self.assertEqual(len(published.layers), 11)
-        self.assertEqual(len(published.diff_ids), 11)
+        self.assertEqual(published.total_layers, 31)
+        self.assertEqual(len(published.layers), 12)
+        self.assertEqual(len(published.diff_ids), 12)
 
     def test_rejects_a_different_live_digest(self):
         with self.assertRaisesRegex(
@@ -337,11 +337,11 @@ class PublishedManifestTest(unittest.TestCase):
                 FakeRegistry(), "minimax-h3-v1", VALID_DIGEST
             )
 
-    def test_rejects_a_manifest_without_thirty_layers(self):
+    def test_rejects_a_manifest_without_thirty_one_layers(self):
         with self.assertRaisesRegex(
-            verify_published.VerificationError, "expected 30"
+            verify_published.VerificationError, "expected 31"
         ):
-            verify_published.load_published(FakeRegistry(layers=29),
+            verify_published.load_published(FakeRegistry(layers=30),
                                             "minimax-h3-v1")
 
     def test_rejects_a_diff_id_count_that_does_not_match(self):

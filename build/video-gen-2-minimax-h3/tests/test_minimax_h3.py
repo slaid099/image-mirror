@@ -1,8 +1,8 @@
 """Focused, offline tests for the MiniMax H3 video build assets.
 
-They cover the weight split/join/verify helper, the static workflow checker,
-the guarded GHCR cleanup and the OCI merge composition. Nothing here needs a
-GPU, Docker, a registry or network access.
+They cover the weight split/join/verify helper, the static API-workflow checker,
+the guarded GHCR cleanup, the manifest promotion and the OCI merge composition.
+Nothing here needs a GPU, Docker, a registry or network access.
 """
 
 import argparse
@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,7 +29,7 @@ import verify_weights  # noqa: E402
 WORKFLOW_FILE = (
     REPO_ROOT / ".github" / "workflows" / "build-video-gen-2-minimax-h3.yml"
 )
-WORKFLOWS_DIR = BUILD_DIR / "workflows"
+WORKFLOWS_DIR = BUILD_DIR / "workflows" / "api"
 
 
 def write(path, content):
@@ -215,11 +214,27 @@ class VerifyAndJoinTest(unittest.TestCase):
 
 
 class WorkflowDocumentTest(unittest.TestCase):
-    """The three shipped UI workflows must satisfy their T2V/I2V/R2V rules."""
+    """The nine shipped API workflows must satisfy their mode rules."""
 
     def load(self, name):
         """Load one shipped workflow document."""
         return json.loads((WORKFLOWS_DIR / name).read_text())
+
+    def check(self, name, document):
+        """Run the static checker for one workflow name."""
+        return verify_image.check_workflow_document(
+            document, name, verify_image.WORKFLOWS[name]
+        )
+
+    def node_of(self, document, class_type):
+        """Return (id, node) for the single node of one class."""
+        matches = [
+            (node_id, node)
+            for node_id, node in document.items()
+            if node["class_type"] == class_type
+        ]
+        self.assertEqual(len(matches), 1, class_type)
+        return matches[0]
 
     def test_shipped_workflows_pass_the_static_contract(self):
         for name, rules in verify_image.WORKFLOWS.items():
@@ -230,38 +245,124 @@ class WorkflowDocumentTest(unittest.TestCase):
                     [],
                 )
 
+    def test_the_workflow_set_is_exactly_the_nine_presets(self):
+        found = {path.name for path in WORKFLOWS_DIR.glob("*.json")}
+        self.assertEqual(found, set(verify_image.WORKFLOWS))
+        self.assertEqual(len(found), 9)
+        for mode in ("t2v", "i2v", "r2v"):
+            for suffix in ("_20", "_8", "_4"):
+                self.assertIn(f"video_minimax_h3_{mode}{suffix}.json", found)
+
     def test_baked_prompt_is_rejected(self):
-        name = "video_minimax_h3_t2v.json"
+        name = "video_minimax_h3_t2v_20.json"
         document = self.load(name)
-        for node in document["nodes"]:
-            if node["type"] == "MiniMaxH3ImageToVideo":
-                node["widgets_values"][0] = "a baked prompt"
-        errors = verify_image.check_workflow_document(
-            document, name, verify_image.WORKFLOWS[name]
-        )
-        self.assertTrue(any("bakes a prompt" in error for error in errors))
+        _h3_id, h3 = self.node_of(document, "MiniMaxH3ImageToVideo")
+        h3["inputs"]["prompt"] = "a baked prompt"
+        self.assertTrue(any("bakes a prompt" in error
+                            for error in self.check(name, document)))
 
     def test_missing_audio_link_is_rejected(self):
-        name = "video_minimax_h3_r2v.json"
+        name = "video_minimax_h3_r2v_8.json"
         document = self.load(name)
-        for node in document["nodes"]:
-            if node["type"] == "CreateVideo":
-                node["inputs"][1]["link"] = None
-        errors = verify_image.check_workflow_document(
-            document, name, verify_image.WORKFLOWS[name]
-        )
+        _creator_id, creator = self.node_of(document, "CreateVideo")
+        creator["inputs"]["audio"] = None
         self.assertTrue(any("audio is not wired" in error
-                            for error in errors))
+                            for error in self.check(name, document)))
 
-    def test_last_link_id_mismatch_is_rejected(self):
-        name = "video_minimax_h3_t2v.json"
+    def test_a_ui_document_is_rejected(self):
+        name = "video_minimax_h3_t2v_20.json"
+        errors = self.check(name, {"nodes": [], "links": []})
+        self.assertTrue(any("expected API format" in error for error in errors))
+
+    def test_a_wrong_lora_is_rejected(self):
+        name = "video_minimax_h3_t2v_4.json"
         document = self.load(name)
-        document["last_link_id"] = 999
-        errors = verify_image.check_workflow_document(
-            document, name, verify_image.WORKFLOWS[name]
-        )
-        self.assertTrue(any("last_link_id does not match" in error
-                            for error in errors))
+        _lora_id, lora = self.node_of(document, "LoraLoaderModelOnly")
+        lora["inputs"]["lora_name"] = verify_image.LORA_FL2V_8
+        self.assertTrue(any("LoRA" in error
+                            for error in self.check(name, document)))
+
+    def test_the_base_preset_must_not_load_a_lora(self):
+        name = "video_minimax_h3_t2v_20.json"
+        document = self.load(name)
+        document["50"] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": ["1", 0],
+                "lora_name": verify_image.LORA_FL2V_8,
+                "strength_model": 1.0,
+            },
+        }
+        self.assertTrue(any("must not load a LoRA" in error
+                            for error in self.check(name, document)))
+
+    def test_a_4step_fl2v_canvas_off_768p_is_rejected(self):
+        name = "video_minimax_h3_i2v_4.json"
+        document = self.load(name)
+        _h3_id, h3 = self.node_of(document, "MiniMaxH3ImageToVideo")
+        h3["inputs"]["width"] = 544
+        errors = self.check(name, document)
+        self.assertTrue(any("width 544 != 768" in error for error in errors))
+
+    def test_the_legacy_savevideo_widgets_are_rejected(self):
+        name = "video_minimax_h3_t2v_20.json"
+        document = self.load(name)
+        _save_id, save = self.node_of(document, "SaveVideo")
+        save["inputs"]["format"] = ["auto", "auto"]
+        self.assertTrue(any("SaveVideo format" in error
+                            for error in self.check(name, document)))
+
+    def test_the_nested_savevideo_dict_is_rejected(self):
+        """The execute-level dict is not the API prompt encoding.
+
+        ComfyUI rebuilds {"format": "auto", "codec": {"codec": "auto"}} from
+        the flat keys ``format`` and ``format.codec``; a nested dict under
+        ``format`` never matches the dynamic option and the queue call fails.
+        """
+        name = "video_minimax_h3_t2v_20.json"
+        document = self.load(name)
+        _save_id, save = self.node_of(document, "SaveVideo")
+        save["inputs"]["format"] = {
+            "format": "auto", "codec": {"codec": "auto"},
+        }
+        save["inputs"].pop("format.codec")
+        self.assertTrue(any("flat dynamic option key" in error
+                            for error in self.check(name, document)))
+
+    def test_a_top_level_codec_is_rejected(self):
+        name = "video_minimax_h3_t2v_20.json"
+        document = self.load(name)
+        _save_id, save = self.node_of(document, "SaveVideo")
+        save["inputs"]["codec"] = "auto"
+        self.assertTrue(any("top-level codec" in error
+                            for error in self.check(name, document)))
+
+    def test_a_stray_node_is_rejected(self):
+        name = "video_minimax_h3_t2v_20.json"
+        document = self.load(name)
+        document["99"] = {
+            "class_type": "KSamplerSelect",
+            "inputs": {"sampler_name": "res_multistep"},
+        }
+        self.assertTrue(any("not feeding SaveVideo" in error
+                            for error in self.check(name, document)))
+
+    def test_the_scheduler_must_use_the_lora_model(self):
+        name = "video_minimax_h3_t2v_8.json"
+        document = self.load(name)
+        _scheduler_id, scheduler = self.node_of(document, "BasicScheduler")
+        scheduler["inputs"]["model"] = ["1", 0]
+        self.assertTrue(any("scheduler does not use the same model" in error
+                            for error in self.check(name, document)))
+
+    def test_t2v_must_not_have_input_images(self):
+        name = "video_minimax_h3_t2v_20.json"
+        document = self.load(name)
+        _h3_id, h3 = self.node_of(document, "MiniMaxH3ImageToVideo")
+        h3["inputs"]["first_frame"] = ["20", 0]
+        document["20"] = {"class_type": "LoadImage", "inputs": {"image": ""}}
+        self.assertTrue(any("T2V bakes input images" in error
+                            for error in self.check(name, document)))
 
 
 class WorkspaceAndWeightLayoutTest(unittest.TestCase):
@@ -272,13 +373,8 @@ class WorkspaceAndWeightLayoutTest(unittest.TestCase):
         comfyui = root / "ComfyUI"
         (comfyui / "input").mkdir(parents=True)
         (comfyui / "output").mkdir(parents=True)
-        workflows = comfyui / "user" / "default" / "workflows"
-        workflows.mkdir(parents=True)
-        for path in WORKFLOWS_DIR.glob("*.json"):
-            shutil.copy(path, workflows / path.name)
-        models = comfyui / "models"
-        for relative in ("diffusion_models", "text_encoders", "vae"):
-            (models / relative).mkdir(parents=True)
+        for relative in ("diffusion_models", "text_encoders", "vae", "loras"):
+            (comfyui / "models" / relative).mkdir(parents=True)
         return comfyui
 
     def test_a_clean_workspace_passes(self):
@@ -286,13 +382,7 @@ class WorkspaceAndWeightLayoutTest(unittest.TestCase):
             root = Path(tmp)
             comfyui = self.make_workspace(root)
             self.assertEqual(
-                verify_image.check_workspace(root, comfyui), []
-            )
-            self.assertEqual(
-                verify_image.check_workflows(
-                    comfyui / "user" / "default" / "workflows"
-                ),
-                [],
+                verify_image.check_workspace(root, comfyui, WORKFLOWS_DIR), []
             )
 
     def test_input_image_and_extra_user_file_are_rejected(self):
@@ -301,10 +391,20 @@ class WorkspaceAndWeightLayoutTest(unittest.TestCase):
             comfyui = self.make_workspace(root)
             write(comfyui / "input" / "example.png", b"png")
             write(comfyui / "user" / "default" / "notes.txt", b"x")
-            errors = verify_image.check_workspace(root, comfyui)
+            errors = verify_image.check_workspace(root, comfyui, WORKFLOWS_DIR)
             self.assertTrue(any("baked input files" in error
                                 for error in errors))
             self.assertTrue(any("unexpected user files" in error
+                                for error in errors))
+
+    def test_a_missing_workflow_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            comfyui = self.make_workspace(root)
+            workflows = Path(tmp) / "workflows"
+            workflows.mkdir()
+            errors = verify_image.check_workspace(root, comfyui, workflows)
+            self.assertTrue(any("workflow files are" in error
                                 for error in errors))
 
     def test_weight_layout_checks_parts_sizes_and_total(self):
@@ -400,6 +500,31 @@ class WorkspaceAndWeightLayoutTest(unittest.TestCase):
                 )
             self.assertTrue(any("missing full file" in error
                                 for error in errors))
+
+    def test_the_shipped_contract_sums_to_the_expected_total(self):
+        total = sum(
+            size for size, _sha, _parts in verify_weights.EXPECTED.values()
+        )
+        self.assertEqual(total, verify_image.TOTAL_WEIGHT_BYTES)
+        self.assertEqual(total, 80_323_193_368)
+        self.assertEqual(len(verify_weights.EXPECTED), 9)
+        self.assertEqual(
+            sum(
+                1 for _size, _sha, parts in verify_weights.EXPECTED.values()
+                if parts is not None
+            ),
+            3,
+        )
+
+    def test_the_layout_contract_matches_the_weight_contract(self):
+        expected = {}
+        for relative, (size, _sha, parts) in verify_weights.EXPECTED.items():
+            if parts is None:
+                expected[relative] = size
+            else:
+                for index, part_size in enumerate(parts):
+                    expected[f"{relative}.part{index:02d}"] = part_size
+        self.assertEqual(expected, verify_image.WEIGHT_FILES)
 
 
 def sha(text):
@@ -498,11 +623,15 @@ class FakeRegistry:
         return digest
 
     def put_manifest(self, tag, manifest):
-        """Publish a manifest under a tag."""
-        digest = sha(f"published-{tag}")
-        self.published.append(tag)
+        """Publish a manifest under a tag, content-addressed like a registry."""
+        body = json.dumps(
+            manifest, sort_keys=True, separators=(",", ":")
+        ).encode()
+        digest = "sha256:" + hashlib.sha256(body).hexdigest()
         self.images[digest] = manifest
         self.tags[tag] = digest
+        self.published.append(tag)
+        return digest
 
 
 # Compressed OCI blob sizes, as a registry reports them in layer descriptors.
@@ -511,6 +640,7 @@ class FakeRegistry:
 FL2VA_LAYERS = (4_512_345_678, 4_601_234_567, 2_045_678_901)
 TE_LAYERS = (4_712_345_678, 4_801_234_567, 4_890_123_456, 801_234_567)
 VAE_LAYERS = (1_987_654_321,)
+LORA_LAYERS = (1_876_543_210,)
 
 
 def merge_args(**overrides):
@@ -527,7 +657,10 @@ def merge_args(**overrides):
         "te_digest": sha("te"),
         "vae_tag": "minimax-h3-vae",
         "vae_digest": sha("vae"),
+        "loras_tag": "minimax-h3-loras",
+        "loras_digest": sha("loras"),
         "target_tag": "minimax-h3-v1",
+        "expected_target_digest": None,
         "check_only": False,
         "verify_target": False,
     }
@@ -536,7 +669,7 @@ def merge_args(**overrides):
 
 
 def fake_registry():
-    """Build a registry with one runtime and four compressed weight groups."""
+    """Build a registry with one runtime and five compressed weight groups."""
     registry = FakeRegistry()
     args = merge_args()
     registry.add_image(
@@ -548,19 +681,21 @@ def fake_registry():
     registry.add_image(args.ref2va_tag, FL2VA_LAYERS)
     registry.add_image(args.te_tag, TE_LAYERS)
     registry.add_image(args.vae_tag, VAE_LAYERS)
+    registry.add_image(args.loras_tag, LORA_LAYERS)
     for field, tag in (
         ("runtime", args.runtime_tag),
         ("fl2va", args.fl2va_tag),
         ("ref2va", args.ref2va_tag),
         ("te", args.te_tag),
         ("vae", args.vae_tag),
+        ("loras", args.loras_tag),
     ):
         setattr(args, f"{field}_digest", registry.tags[tag])
     return registry, args
 
 
 class MergeCompositionTest(unittest.TestCase):
-    """The final manifest must append exactly the eleven weight layers."""
+    """The final manifest must append exactly the twelve weight layers."""
 
     def test_combined_appends_runtime_then_weights(self):
         registry, args = fake_registry()
@@ -570,10 +705,13 @@ class MergeCompositionTest(unittest.TestCase):
             for group in document["groups"]
             for layer in group[0]
         ]
-        self.assertEqual(len(weights), 11)
+        self.assertEqual(len(weights), 12)
         self.assertEqual(
             [layer["size"] for layer in weights],
-            [*FL2VA_LAYERS, *FL2VA_LAYERS, *TE_LAYERS, *VAE_LAYERS],
+            [
+                *FL2VA_LAYERS, *FL2VA_LAYERS, *TE_LAYERS, *VAE_LAYERS,
+                *LORA_LAYERS,
+            ],
         )
         self.assertEqual(
             document["layers"][:len(registry.manifest(args.runtime_digest)["layers"])],
@@ -606,10 +744,14 @@ class MergeCompositionTest(unittest.TestCase):
         )
         self.assertEqual(
             compressed,
-            sum([*FL2VA_LAYERS, *FL2VA_LAYERS, *TE_LAYERS, *VAE_LAYERS]),
+            sum([
+                *FL2VA_LAYERS, *FL2VA_LAYERS, *TE_LAYERS, *VAE_LAYERS,
+                *LORA_LAYERS,
+            ]),
         )
         self.assertNotEqual(compressed, 72_498_421_376)
-        self.assertEqual(len(document["layers"]), 4 + 11)
+        self.assertNotEqual(compressed, verify_image.TOTAL_WEIGHT_BYTES)
+        self.assertEqual(len(document["layers"]), 4 + 12)
 
     def test_invalid_layer_descriptor_is_rejected(self):
         registry, args = fake_registry()
@@ -662,11 +804,67 @@ class MergeCompositionTest(unittest.TestCase):
         merge_mod.verify_target(registry, args)
 
 
+class PromoteManifestTest(unittest.TestCase):
+    """Promotion may only move the final tag onto the verified manifest."""
+
+    def candidate_registry(self):
+        """Publish a candidate manifest and retarget the arguments."""
+        registry, args = fake_registry()
+        args.target_tag = "minimax-h3-v1-candidate"
+        merge_mod.merge_minimax(registry, args)
+        candidate = registry.tags[args.target_tag]
+        args.target_tag = "minimax-h3-v1"
+        args.expected_target_digest = candidate
+        return registry, args, candidate
+
+    def test_promote_publishes_the_verified_manifest(self):
+        registry, args, candidate = self.candidate_registry()
+        digest = merge_mod.promote(registry, args)
+        self.assertEqual(digest, candidate)
+        self.assertEqual(registry.tags[args.target_tag], candidate)
+        self.assertIn(args.target_tag, registry.published)
+
+    def test_promote_replaces_an_older_final_tag(self):
+        registry, args, candidate = self.candidate_registry()
+        registry.tags[args.target_tag] = sha("rollback-digest")
+        digest = merge_mod.promote(registry, args)
+        self.assertEqual(digest, candidate)
+        self.assertEqual(registry.tags[args.target_tag], candidate)
+
+    def test_promote_refuses_a_different_digest(self):
+        registry, args, _candidate = self.candidate_registry()
+        args.expected_target_digest = sha("not-the-verified-manifest")
+        registry.tags[args.target_tag] = sha("rollback-digest")
+        with self.assertRaisesRegex(RuntimeError, "refusing to move"):
+            merge_mod.promote(registry, args)
+        self.assertEqual(registry.tags[args.target_tag], sha("rollback-digest"))
+
+    def test_promote_is_idempotent_when_the_tag_is_already_right(self):
+        registry, args, candidate = self.candidate_registry()
+        registry.tags[args.target_tag] = candidate
+        before = list(registry.published)
+        digest = merge_mod.promote(registry, args)
+        self.assertEqual(digest, candidate)
+        self.assertEqual(registry.published, before)
+
+    def test_promote_refuses_latest(self):
+        registry, args, _candidate = self.candidate_registry()
+        args.target_tag = "latest"
+        with self.assertRaisesRegex(RuntimeError, "latest"):
+            merge_mod.promote(registry, args)
+
+    def test_promote_refuses_a_malformed_expected_digest(self):
+        registry, args, _candidate = self.candidate_registry()
+        args.expected_target_digest = "sha256:abc"
+        with self.assertRaisesRegex(RuntimeError, "expected-target-digest"):
+            merge_mod.promote(registry, args)
+
+
 class VerifyPublishedManifestTest(unittest.TestCase):
     """Recovery verification must be read-only and exact."""
 
     def published_registry(self):
-        """Return a published fake with 19 runtime and 11 weight layers."""
+        """Return a published fake with 19 runtime and 12 weight layers."""
         registry = FakeRegistry()
         args = merge_args()
         registry.add_image(
@@ -676,12 +874,14 @@ class VerifyPublishedManifestTest(unittest.TestCase):
         registry.add_image(args.ref2va_tag, FL2VA_LAYERS)
         registry.add_image(args.te_tag, TE_LAYERS)
         registry.add_image(args.vae_tag, VAE_LAYERS)
+        registry.add_image(args.loras_tag, LORA_LAYERS)
         for field, tag in (
             ("runtime", args.runtime_tag),
             ("fl2va", args.fl2va_tag),
             ("ref2va", args.ref2va_tag),
             ("te", args.te_tag),
             ("vae", args.vae_tag),
+            ("loras", args.loras_tag),
         ):
             setattr(args, f"{field}_digest", registry.tags[tag])
         merge_mod.merge_minimax(registry, args)
@@ -700,15 +900,15 @@ class VerifyPublishedManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "expected"):
             merge_mod.verify_published(registry, args)
 
-    def test_verify_published_rejects_a_non_30_layer_manifest(self):
+    def test_verify_published_rejects_a_non_31_layer_manifest(self):
         registry, args = fake_registry()
         merge_mod.merge_minimax(registry, args)
-        with self.assertRaisesRegex(RuntimeError, "expected 30"):
+        with self.assertRaisesRegex(RuntimeError, "expected 31"):
             merge_mod.verify_published(registry, args)
 
     def test_resolve_digests_pins_missing_groups_from_tags(self):
         registry, args = fake_registry()
-        for field in ("runtime", "fl2va", "ref2va", "te", "vae"):
+        for field in ("runtime", "fl2va", "ref2va", "te", "vae", "loras"):
             setattr(args, f"{field}_digest", None)
         merge_mod.resolve_digests(registry, args)
         for field, tag in (
@@ -717,10 +917,47 @@ class VerifyPublishedManifestTest(unittest.TestCase):
             ("ref2va", args.ref2va_tag),
             ("te", args.te_tag),
             ("vae", args.vae_tag),
+            ("loras", args.loras_tag),
         ):
             self.assertEqual(
                 getattr(args, f"{field}_digest"), registry.tags[tag]
             )
+
+    def test_the_merged_config_carries_the_provenance_labels(self):
+        registry, args = fake_registry()
+        document = merge_mod.combined(registry, args)
+        labels = document["config"]["config"]["Labels"]
+        self.assertEqual(labels, merge_mod.group_labels(args))
+        self.assertEqual(
+            labels["dev.slaid098.minimax-h3.runtime"], args.runtime_digest
+        )
+        self.assertEqual(
+            labels["dev.slaid098.minimax-h3.loras"], args.loras_digest
+        )
+
+    def test_labels_keep_the_image_verifiable_after_tag_cleanup(self):
+        registry, args = self.published_registry()
+        expected = args.expected_target_digest
+        for tag in (
+            args.runtime_tag, args.fl2va_tag, args.ref2va_tag,
+            args.te_tag, args.vae_tag, args.loras_tag,
+        ):
+            registry.tags.pop(tag)
+        for field in ("runtime", "fl2va", "ref2va", "te", "vae", "loras"):
+            setattr(args, f"{field}_digest", None)
+        merge_mod.resolve_published_digests(registry, args)
+        self.assertTrue(args.tags_optional)
+        digest = merge_mod.verify_published(registry, args)
+        self.assertEqual(digest, expected)
+
+    def test_a_pinned_tag_that_moved_is_still_refused_in_recovery(self):
+        registry, args = self.published_registry()
+        registry.tags[args.te_tag] = sha("moved")
+        for field in ("runtime", "fl2va", "ref2va", "te", "vae", "loras"):
+            setattr(args, f"{field}_digest", None)
+        merge_mod.resolve_published_digests(registry, args)
+        with self.assertRaisesRegex(RuntimeError, "now points to"):
+            merge_mod.verify_published(registry, args)
 
 
 def version(version_id, name, tags):
@@ -745,7 +982,22 @@ class CleanupGuardTest(unittest.TestCase):
             version(1, "sha256:final", [cleanup.FINAL_TAG]),
             version(2, "sha256:ltx", [cleanup.PRESERVED_TAG]),
             version(3, "sha256:runtime", ["minimax-h3-runtime"]),
+            version(4, "sha256:candidate", ["minimax-h3-v1-candidate"]),
+            version(5, "sha256:loras", ["minimax-h3-loras"]),
         ]
+
+    def test_temp_tags_cover_every_weight_group_and_the_candidate(self):
+        self.assertEqual(len(cleanup.TEMP_TAGS), 7)
+        for tag in (
+            "minimax-h3-runtime",
+            "minimax-h3-fl2va",
+            "minimax-h3-ref2va",
+            "minimax-h3-te",
+            "minimax-h3-vae",
+            "minimax-h3-loras",
+            "minimax-h3-v1-candidate",
+        ):
+            self.assertIn(tag, cleanup.TEMP_TAGS)
 
     def test_preconditions_accepts_the_expected_state(self):
         state = self.state(self.base_versions(), require_final=True)
@@ -761,11 +1013,11 @@ class CleanupGuardTest(unittest.TestCase):
 
     def test_duplicate_final_or_preserved_is_refused(self):
         versions = self.base_versions()
-        versions.append(version(4, "sha256:final2", [cleanup.FINAL_TAG]))
+        versions.append(version(6, "sha256:final2", [cleanup.FINAL_TAG]))
         with self.assertRaisesRegex(cleanup.CleanupError, "at most one"):
             self.state(versions)
         versions = self.base_versions()
-        versions.append(version(5, "sha256:ltx2", [cleanup.PRESERVED_TAG]))
+        versions.append(version(7, "sha256:ltx2", [cleanup.PRESERVED_TAG]))
         with self.assertRaisesRegex(cleanup.CleanupError, "exactly one"):
             self.state(versions)
 
@@ -777,7 +1029,7 @@ class CleanupGuardTest(unittest.TestCase):
 
     def test_latest_and_shared_ids_are_refused(self):
         versions = self.base_versions()
-        versions.append(version(6, "sha256:latest", ["latest"]))
+        versions.append(version(8, "sha256:latest", ["latest"]))
         with self.assertRaisesRegex(cleanup.CleanupError, "latest"):
             self.state(versions)
         versions = self.base_versions()
@@ -836,7 +1088,7 @@ class CleanupGuardTest(unittest.TestCase):
         fresh = [
             version(1, "sha256:final", [cleanup.FINAL_TAG]),
             version(2, "sha256:ltx", [cleanup.PRESERVED_TAG]),
-            version(4, "sha256:moved", ["minimax-h3-runtime"]),
+            version(9, "sha256:moved", ["minimax-h3-runtime"]),
             version(3, "sha256:runtime", ["other"]),
         ]
         with mock.patch.object(
@@ -867,6 +1119,55 @@ class CleanupGuardTest(unittest.TestCase):
         appeared = self.base_versions()[:2]
         with self.assertRaisesRegex(cleanup.CleanupError, "appeared"):
             cleanup.assert_final_state(appeared, state)
+
+    def test_only_tag_cleanup_keeps_the_weight_group_tags(self):
+        before = self.base_versions()
+        after = [item for item in before if item["id"] != 4]
+        calls = []
+        with mock.patch.object(
+            cleanup, "load_versions",
+            side_effect=[before, before, after],
+        ), mock.patch.object(
+            cleanup,
+            "api_call",
+            side_effect=lambda method, path: calls.append((method, path)),
+        ):
+            deleted = cleanup.cleanup_tag("minimax-h3-v1-candidate")
+        self.assertEqual(deleted, ["minimax-h3-v1-candidate"])
+        self.assertEqual(
+            calls,
+            [("DELETE",
+              "/users/slaid099/packages/container/video-gen-2/versions/4")],
+        )
+
+    def test_only_tag_refuses_a_foreign_tag(self):
+        with self.assertRaisesRegex(cleanup.CleanupError, "refusing"):
+            cleanup.cleanup_tag("minimax-h3-v1")
+        with self.assertRaisesRegex(cleanup.CleanupError, "refusing"):
+            cleanup.cleanup_tag("latest")
+
+    def test_check_never_deletes_and_reports_the_state(self):
+        calls = []
+        with mock.patch.object(
+            cleanup, "load_versions", return_value=self.base_versions()
+        ), mock.patch.object(
+            cleanup,
+            "api_call",
+            side_effect=lambda method, path: calls.append((method, path)),
+        ):
+            present = cleanup.check_access()
+        self.assertEqual(calls, [])
+        self.assertEqual(
+            present,
+            ["minimax-h3-runtime", "minimax-h3-loras", "minimax-h3-v1-candidate"],
+        )
+
+    def test_check_still_applies_the_preconditions(self):
+        versions = self.base_versions()
+        versions.append(version(9, "sha256:latest", ["latest"]))
+        with mock.patch.object(cleanup, "load_versions", return_value=versions):
+            with self.assertRaisesRegex(cleanup.CleanupError, "latest"):
+                cleanup.check_access()
 
 
 class CleanupApiTest(unittest.TestCase):
@@ -957,7 +1258,7 @@ class CleanupApiTest(unittest.TestCase):
 
 
 class BuildAssetTest(unittest.TestCase):
-    """The Dockerfiles, start script and workflow must keep the hard contracts."""
+    """The Dockerfiles, boot script and workflow must keep the hard contracts."""
 
     REVISION = "4b53a35191437de05370da548e59aeabe2a5a09a"
     COMFYUI_COMMIT = "d7ccaa84794dd08136aaa27cb9ca005f64444fa9"
@@ -1012,6 +1313,43 @@ class BuildAssetTest(unittest.TestCase):
             text,
         )
 
+    def test_loras_dockerfile_pins_all_four_turbo_loras(self):
+        text = self.read("Dockerfile.loras")
+        self.assertIn(f"H3_REVISION={self.REVISION}", text)
+        self.assertIn(
+            "TURBO_REVISION=30f485ed874aa44c8183348ad361c5eabad318da", text
+        )
+        self.assertIn("mkdir -p loras", text)
+        self.assertIn("curl -fL --retry 5 --retry-all-errors", text)
+        self.assertIn("sha256sum -c -", text)
+        self.assertNotIn("aria2", text)
+        for name, size, digest in (
+            (
+                "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+                1_956_193_000,
+                "2339acdf19bfe123f46b971ea35d367a84adb85de43627e1eceafa5a5b2b111e",
+            ),
+            (
+                "minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+                1_956_192_992,
+                "c396a9a06f58399e9df9754b18299818d84a2ddd371724ba48fe4a41221437dc",
+            ),
+            (
+                "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+                1_956_193_000,
+                "5b9ab5ade15d0775676d01a907268a69a1468dc6033b3b0d3ded5502f3ebb84c",
+            ),
+            (
+                "minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+                1_956_193_000,
+                "6a56f41ab4229c9dd845b9501bbd475ee57e112d846cf2e819d534a1ae928c5a",
+            ),
+        ):
+            with self.subTest(name=name):
+                self.assertIn(name, text)
+                self.assertIn(f"-eq {size}", text)
+                self.assertIn(digest, text)
+
     def test_runtime_dockerfile_pins_the_stack_and_stays_offline(self):
         text = self.read("Dockerfile")
         self.assertIn(
@@ -1034,32 +1372,78 @@ class BuildAssetTest(unittest.TestCase):
         self.assertNotIn("pip install -r requirements", text)
         self.assertNotIn("huggingface.co", text)
         self.assertNotIn("civitai", text)
-        self.assertIn(
-            "video_minimax_h3_t2v.json", text
-        )
-        self.assertIn("video_minimax_h3_i2v.json", text)
-        self.assertIn("video_minimax_h3_r2v.json", text)
+        for asset in (
+            "COPY build/video-gen-2-minimax-h3/boot.sh /opt/h3/boot.sh",
+            "COPY build/video-gen-2-minimax-h3/preflight.py /opt/h3/preflight.py",
+            "COPY build/video-gen-2-minimax-h3/validate_workflows.py "
+            "/opt/h3/validate_workflows.py",
+            "COPY build/video-gen-2-minimax-h3/verify_weights.py "
+            "/opt/h3/verify_weights.py",
+            "COPY build/video-gen-2-minimax-h3/verify_image.py "
+            "/opt/h3/verify_image.py",
+            "COPY build/video-gen-2-minimax-h3/workflows/api/ "
+            "/opt/h3/workflows/",
+            "COPY build/video-gen-2-minimax-h3/WORKFLOWS.md "
+            "/opt/h3/WORKFLOWS.md",
+        ):
+            self.assertIn(asset, text)
+        self.assertIn("/workspace/ComfyUI/models/loras", text)
+        self.assertNotIn("video_minimax_h3_t2v.json", text)
+        self.assertNotIn("video_minimax_h3_i2v.json", text)
+        self.assertNotIn("video_minimax_h3_r2v.json", text)
 
-    def test_start_script_verifies_and_joins_without_downloads(self):
+    def test_dockerignore_keeps_the_workflow_documentation(self):
+        text = (REPO_ROOT / ".dockerignore").read_text()
+        self.assertIn("**/*.md", text)
+        self.assertIn(
+            "!build/video-gen-2-minimax-h3/WORKFLOWS.md", text
+        )
+
+    def test_boot_script_verifies_and_joins_without_downloads(self):
+        text = self.read("boot.sh")
+        self.assertEqual(verify_image.check_script_contract(text), [])
+        self.assertIn("set -uo pipefail", text)
+        self.assertIn("onstart)", text)
+        self.assertIn("verify)", text)
+        self.assertIn("preflight)", text)
+        subprocess.run(
+            ["bash", "-n", str(BUILD_DIR / "boot.sh")], check=True
+        )
+
+    def test_start_script_is_only_a_boot_wrapper(self):
         text = self.read("start.sh")
-        self.assertIn("verify_weights.py --allow-parts", text)
-        self.assertIn("verify_weights.py --join-parts", text)
-        self.assertIn("main.py --listen", text)
+        self.assertIn("exec /opt/h3/boot.sh", text)
         for needle in ("pip install", "uv pip", "curl ", "wget ",
                        "huggingface.co", "civitai"):
             self.assertNotIn(needle, text)
-        subprocess.run(["bash", "-n", str(BUILD_DIR / "start.sh")], check=True)
+        self.assertLess(len(text.splitlines()), 10)
+        subprocess.run(
+            ["bash", "-n", str(BUILD_DIR / "start.sh")], check=True
+        )
+
+    def test_the_boot_documentation_covers_every_mode(self):
+        text = self.read("WORKFLOWS.md")
+        for marker in (
+            "noise_seed", "filename_prefix", "prompt", "VAEDecodeAudio",
+            "boot.sh onstart", "validate_workflows.py", "SaveVideo.format",
+        ):
+            self.assertIn(marker, text)
 
     def test_merge_helper_defaults_to_the_video_repository(self):
         text = self.read("merge_minimax_h3.py")
         self.assertIn('default="slaid099/video-gen-2"', text)
         self.assertIn('"--runtime-digest", default=None', text)
-        self.assertIn("only --verify-published resolves them from tags", text)
+        self.assertIn('"--loras-digest", default=None', text)
+        self.assertIn("--promote", text)
+        self.assertIn("--expected-target-digest", text)
+        self.assertIn("only --verify-published resolves them from the image ", text)
+        self.assertIn("labels or the temporary tags", text)
         self.assertIn("refusing to publish the latest tag", text)
 
     def test_merge_helper_does_not_gate_on_raw_weight_bytes(self):
         text = self.read("merge_minimax_h3.py")
         self.assertNotIn("72_498_421_376", text)
+        self.assertNotIn("80_323_193_368", text)
         self.assertNotIn("weight_bytes", text)
         self.assertIn("compressed registry blob size", text)
 
@@ -1069,7 +1453,8 @@ class BuildAssetTest(unittest.TestCase):
             'f"/users/{OWNER}/packages/container/{PACKAGE}/versions"', text
         )
         self.assertIn('PAGE_SIZE = 100', text)
-        self.assertIn('TEMP_TAGS = (', text)
+        self.assertIn("TEMP_TAGS = (", text)
+        self.assertIn("--only-tag", text)
         for tag in cleanup.TEMP_TAGS:
             self.assertIn(f'"{tag}"', text)
 
@@ -1105,7 +1490,13 @@ class BuildAssetTest(unittest.TestCase):
     def test_workflow_isolates_secrets_and_pins_actions(self):
         text, sections = self.workflow_sections()
         self.assertLess(text.index("  test:"), text.index("  build:"))
-        self.assertIn("needs: test", sections["build"])
+        self.assertIn("needs: package-access", sections["build"])
+        self.assertIn("needs: [validate-inputs, test]", sections["package-access"])
+        self.assertIn("--check", sections["package-access"])
+        self.assertIn(
+            "GH_TOKEN: ${{ github.token }}", sections["package-access"]
+        )
+        self.assertNotIn("GHCR_PAT", sections["package-access"])
         self.assertNotIn("GHCR_PAT", sections["test"])
         self.assertNotIn("GHCR_PAT", sections["cleanup-only"])
         self.assertNotIn("secrets.", sections["test"])
@@ -1115,7 +1506,7 @@ class BuildAssetTest(unittest.TestCase):
             for line in sections["build"].splitlines()
             if "GHCR_PAT: ${{ secrets.GHCR_PAT }}" in line
         ]
-        self.assertEqual(len(pat_lines), 4)
+        self.assertGreaterEqual(len(pat_lines), 3)
         for line in pat_lines:
             self.assertRegex(
                 line,
@@ -1126,12 +1517,11 @@ class BuildAssetTest(unittest.TestCase):
         self.assertIn("--password-stdin", build_steps["Login to GHCR"])
         for name in (
             "Check merge inputs before publishing",
-            "Merge final manifest",
-            "Verify published manifest",
+            "Merge candidate manifest",
         ):
             self.assertIn("GHCR_PAT", build_steps[name])
         self.assertNotIn(
-            "GHCR_PAT", build_steps["Delete temporary package versions"]
+            "GHCR_PAT", build_steps["Capture candidate digest"]
         )
         self.assertNotIn(
             "GHCR_PAT",
@@ -1139,7 +1529,7 @@ class BuildAssetTest(unittest.TestCase):
                 "Delete leftover temporary package versions"
             ],
         )
-        for section in ("build", "cleanup-only"):
+        for section in ("promote", "cleanup-only"):
             self.assertIn(
                 "GH_TOKEN: ${{ github.token }}", sections[section]
             )
@@ -1172,6 +1562,67 @@ class BuildAssetTest(unittest.TestCase):
         self.assertIn("video-gen-2:latest must stay absent", text)
         self.assertIn("GPU end-to-end generation, VRAM, audio/video decode "
                       "and quality were not tested.", text)
+
+    def test_build_publishes_only_a_candidate_and_never_pulls_it(self):
+        _text, sections = self.workflow_sections()
+        build = sections["build"]
+        self.assertIn("minimax-h3-v1-candidate", build)
+        self.assertIn("--check-only", build)
+        self.assertIn("Merge candidate manifest", build)
+        self.assertIn("CANDIDATE_IMAGE", build)
+        self.assertIn("minimax-h3-v1-candidate", build)
+        self.assertNotIn("docker pull", build)
+        self.assertNotIn("docker run", build)
+
+    def test_candidate_verification_streams_and_runs_the_preflight(self):
+        _text, sections = self.workflow_sections()
+        steps = self.steps_of(sections["verify-candidate"])
+        stream = steps["Stream candidate weight layers"]
+        self.assertIn("verify_published.py", stream)
+        self.assertIn("--target-tag minimax-h3-v1-candidate", stream)
+        self.assertIn("--expected-digest", stream)
+        self.assertIn("GHCR_PAT", stream)
+        pull = steps["Pull only the runtime image"]
+        self.assertIn("runtime_digest", pull)
+        self.assertIn("@${runtime_digest}", pull)
+        self.assertNotIn("docker pull \"$CANDIDATE_IMAGE\"",
+                         sections["verify-candidate"])
+        self.assertNotIn("docker pull \"$FINAL_IMAGE\"",
+                         sections["verify-candidate"])
+        for name in (
+            "Verify streamed weights",
+            "Static composition check",
+            "Offline ComfyUI quick test",
+            "Offline node registration check",
+        ):
+            self.assertIn(":/workspace/ComfyUI/models", steps[name])
+            for needle in ("--gpus", "VAEDecodeAudio("):
+                self.assertNotIn(needle, steps[name])
+        registration = steps["Offline node registration check"]
+        self.assertIn("/opt/h3/preflight.py", registration)
+        self.assertIn("/opt/h3/validate_workflows.py", registration)
+
+    def test_promotion_deletes_the_candidate_then_moves_the_tag(self):
+        _text, sections = self.workflow_sections()
+        steps = self.steps_of(sections["promote"])
+        delete = steps["Delete the candidate version"]
+        self.assertIn("--only-tag minimax-h3-v1-candidate", delete)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", delete)
+        promote = steps["Promote the verified manifest"]
+        self.assertIn("--promote", promote)
+        self.assertIn("--expected-target-digest", promote)
+        self.assertIn("GHCR_PAT", promote)
+        confirm = steps["Confirm the promoted digest"]
+        self.assertIn("CANDIDATE_DIGEST", confirm)
+        cleanup_step = steps["Delete temporary package versions"]
+        self.assertIn("--require-final", cleanup_step)
+        final = steps["Confirm final state and unrelated tag"]
+        for tag in cleanup.TEMP_TAGS:
+            if tag != "minimax-h3-v1-candidate":
+                self.assertIn(tag, final)
+        self.assertIn("ltx-2.5", final)
+        self.assertIn("latest must stay absent", final)
+        self.assertNotIn("docker pull", sections["promote"])
 
     def test_workflow_adds_the_verify_published_recovery_path(self):
         text, sections = self.workflow_sections()

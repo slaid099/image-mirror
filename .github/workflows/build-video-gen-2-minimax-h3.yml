@@ -8,13 +8,17 @@ on:
         type: boolean
         default: false
       verify_published:
-        description: Verify the already-published minimax-h3-v1 without a full pull
+        description: Verify a published minimax-h3 tag without a full pull
         type: boolean
         default: false
       expected_final_digest:
-        description: Expected final manifest digest for verify_published (sha256:...)
+        description: Expected manifest digest for verify_published (sha256:...)
         type: string
         default: ""
+      target_tag:
+        description: Published tag for verify_published
+        type: string
+        default: minimax-h3-v1
 
 permissions:
   contents: read
@@ -22,6 +26,17 @@ permissions:
 concurrency:
   group: build-video-gen-2-minimax-h3
   cancel-in-progress: false
+
+env:
+  FINAL_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-v1
+  CANDIDATE_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate
+  RUNTIME_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-runtime
+  FL2VA_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-fl2va
+  REF2VA_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-ref2va
+  TE_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-te
+  VAE_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-vae
+  LORAS_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-loras
+  LTX_IMAGE: ghcr.io/slaid099/video-gen-2:ltx-2.5
 
 jobs:
   validate-inputs:
@@ -65,23 +80,46 @@ jobs:
       - name: Run helper tests
         run: python3 -m unittest discover -s build/video-gen-2-minimax-h3/tests
 
+  package-access:
+    name: Check package access before the build
+    needs: [validate-inputs, test]
+    if: ${{ !inputs.cleanup_only && !inputs.verify_published }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Read and guard the package versions with github.token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --check | tee /tmp/minimax-h3-access.json
+
   build:
-    name: video-gen-2:minimax-h3-v1
-    needs: test
+    name: Build and publish the candidate
+    needs: package-access
     if: ${{ !inputs.cleanup_only && !inputs.verify_published }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     permissions:
       contents: read
       packages: write
-    env:
-      IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-v1
-      RUNTIME_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-runtime
-      FL2VA_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-fl2va
-      REF2VA_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-ref2va
-      TE_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-te
-      VAE_IMAGE: ghcr.io/slaid099/video-gen-2:minimax-h3-vae
-      LTX_IMAGE: ghcr.io/slaid099/video-gen-2:ltx-2.5
+    outputs:
+      runtime: ${{ steps.digests.outputs.runtime }}
+      fl2va: ${{ steps.digests.outputs.fl2va }}
+      ref2va: ${{ steps.digests.outputs.ref2va }}
+      te: ${{ steps.digests.outputs.te }}
+      vae: ${{ steps.digests.outputs.vae }}
+      loras: ${{ steps.digests.outputs.loras }}
+      candidate_digest: ${{ steps.candidate.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -129,12 +167,13 @@ jobs:
             fi
             echo "$reference is absent"
           }
-          refuse_absent "$IMAGE"
+          refuse_absent "$CANDIDATE_IMAGE"
           refuse_absent "$RUNTIME_IMAGE"
           refuse_absent "$FL2VA_IMAGE"
           refuse_absent "$REF2VA_IMAGE"
           refuse_absent "$TE_IMAGE"
           refuse_absent "$VAE_IMAGE"
+          refuse_absent "$LORAS_IMAGE"
           refuse_absent ghcr.io/slaid099/video-gen-2:latest
 
       - name: Snapshot unrelated tag digest
@@ -200,6 +239,16 @@ jobs:
           docker buildx prune -af
           docker buildx imagetools inspect "$VAE_IMAGE"
 
+      - name: Build and push turbo LoRAs
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 \
+            --provenance=false --sbom=false --push \
+            -t "$LORAS_IMAGE" \
+            -f build/video-gen-2-minimax-h3/Dockerfile.loras .
+          docker buildx prune -af
+          docker buildx imagetools inspect "$LORAS_IMAGE"
+
       - name: Resolve group digests
         id: digests
         run: |
@@ -209,7 +258,8 @@ jobs:
             "fl2va=$FL2VA_IMAGE" \
             "ref2va=$REF2VA_IMAGE" \
             "te=$TE_IMAGE" \
-            "vae=$VAE_IMAGE"; do
+            "vae=$VAE_IMAGE" \
+            "loras=$LORAS_IMAGE"; do
             name="${pair%%=*}"
             reference="${pair#*=}"
             digest="$(docker buildx imagetools inspect \
@@ -238,16 +288,18 @@ jobs:
             --te-digest "${{ steps.digests.outputs.te }}" \
             --vae-tag minimax-h3-vae \
             --vae-digest "${{ steps.digests.outputs.vae }}" \
-            --target-tag minimax-h3-v1 \
+            --loras-tag minimax-h3-loras \
+            --loras-digest "${{ steps.digests.outputs.loras }}" \
+            --target-tag minimax-h3-v1-candidate \
             --check-only
 
-      - name: Merge final manifest
+      - name: Merge candidate manifest
         env:
           GHCR_PAT: ${{ secrets.GHCR_PAT }}
         run: |
           set -euo pipefail
-          if docker buildx imagetools inspect "$IMAGE" >/dev/null 2>&1; then
-            echo "::error::$IMAGE appeared during the build; refusing to overwrite"
+          if docker buildx imagetools inspect "$CANDIDATE_IMAGE" >/dev/null 2>&1; then
+            echo "::error::$CANDIDATE_IMAGE appeared during the build; refusing to overwrite"
             exit 1
           fi
           python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
@@ -262,115 +314,266 @@ jobs:
             --te-digest "${{ steps.digests.outputs.te }}" \
             --vae-tag minimax-h3-vae \
             --vae-digest "${{ steps.digests.outputs.vae }}" \
-            --target-tag minimax-h3-v1
-          docker buildx imagetools inspect "$IMAGE"
+            --loras-tag minimax-h3-loras \
+            --loras-digest "${{ steps.digests.outputs.loras }}" \
+            --target-tag minimax-h3-v1-candidate
+          docker buildx imagetools inspect "$CANDIDATE_IMAGE"
 
-      - name: Verify published manifest
+      - name: Capture candidate digest
+        id: candidate
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect \
+            --format '{{.Manifest.Digest}}' "$CANDIDATE_IMAGE")"
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::unexpected candidate digest: $digest"
+            exit 1
+          fi
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          echo "Candidate digest: $digest"
+
+      - name: Report candidate scope
+        if: always()
+        run: |
+          {
+            echo "## video-gen-2:minimax-h3-v1 candidate"
+            echo ""
+            echo "- Final image built and published as \`minimax-h3-v1-candidate\` only."
+            echo "- \`minimax-h3-v1\` was not touched."
+            echo "- The candidate is verified by streaming its weight layers in the next job."
+            echo "- CPU and offline validation only."
+            echo "- GPU end-to-end generation, VRAM, audio/video decode and quality were not tested."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  verify-candidate:
+    name: Verify the candidate without a full pull
+    needs: build
+    if: ${{ !inputs.cleanup_only && !inputs.verify_published }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      packages: read
+    env:
+      WEIGHTS_DIR: /tmp/minimax-h3-weights
+      CANDIDATE_DIGEST: ${{ needs.build.outputs.candidate_digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift \
+            /usr/local/.ghcup /usr/local/julia* /usr/lib/jvm /opt/az \
+            /opt/microsoft /usr/local/aws-cli /usr/local/share/powershell \
+            /usr/local/lib/node_modules
+          sudo apt-get clean
+          sudo swapoff -a || true
+          sudo rm -f /swapfile
+          sudo docker system prune -af || true
+          df -h /
+
+      - name: Login to GHCR
         env:
           GHCR_PAT: ${{ secrets.GHCR_PAT }}
         run: |
-          python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
-            --repository slaid099/video-gen-2 \
-            --runtime-tag minimax-h3-runtime \
-            --runtime-digest "${{ steps.digests.outputs.runtime }}" \
-            --fl2va-tag minimax-h3-fl2va \
-            --fl2va-digest "${{ steps.digests.outputs.fl2va }}" \
-            --ref2va-tag minimax-h3-ref2va \
-            --ref2va-digest "${{ steps.digests.outputs.ref2va }}" \
-            --te-tag minimax-h3-te \
-            --te-digest "${{ steps.digests.outputs.te }}" \
-            --vae-tag minimax-h3-vae \
-            --vae-digest "${{ steps.digests.outputs.vae }}" \
-            --target-tag minimax-h3-v1 \
-            --verify-target
+          set -euo pipefail
+          test -n "$GHCR_PAT"
+          printf '%s' "$GHCR_PAT" | docker login ghcr.io -u slaid099 --password-stdin
 
-      - name: Pull final image
+      - name: Pull only the runtime image
         run: |
           set -euo pipefail
-          docker buildx prune -af
-          (while true; do sleep 60; df -h / | tail -1; done) &
-          MONITOR_PID=$!
-          trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
-          docker pull "$IMAGE"
-          df -h /
+          runtime_digest="${{ needs.build.outputs.runtime }}"
+          if ! [[ "$runtime_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::unexpected runtime digest: $runtime_digest"
+            exit 1
+          fi
+          reference="ghcr.io/slaid099/video-gen-2@${runtime_digest}"
+          docker pull "$reference"
+          echo "Pulled runtime image $reference"
+          echo "RUNTIME_REF=$reference" >>"$GITHUB_ENV"
 
-      - name: Verify baked weights
-        run: docker run --rm --network none "$IMAGE" verify
+      - name: Stream candidate weight layers
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+        run: |
+          set -euo pipefail
+          python3 build/video-gen-2-minimax-h3/verify_published.py \
+            --repository slaid099/video-gen-2 \
+            --target-tag minimax-h3-v1-candidate \
+            --expected-digest "$CANDIDATE_DIGEST" \
+            --weights-dir "$WEIGHTS_DIR" | tee /tmp/minimax-h3-stream.json
+
+      - name: Verify streamed weights
+        run: |
+          docker run --rm --network none \
+            -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
+            "$RUNTIME_REF" verify
 
       - name: Repeat offline verification
-        run: docker run --rm --network none "$IMAGE" verify
+        run: |
+          docker run --rm --network none \
+            -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
+            "$RUNTIME_REF" verify
 
       - name: Static composition check
         run: |
-          docker run --rm --network none --entrypoint python3 "$IMAGE" \
-            /usr/local/bin/verify_image.py
+          docker run --rm --network none \
+            -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
+            --entrypoint python3 "$RUNTIME_REF" \
+            /opt/h3/verify_image.py
 
       - name: Offline ComfyUI quick test
         run: |
           # The pinned ComfyUI calls torch.cuda.current_device() while importing
           # comfy.model_management, so a driverless runner needs --cpu. Nothing
           # is generated and no GPU is required.
-          docker run --rm --network none --entrypoint python3 "$IMAGE" \
+          docker run --rm --network none \
+            -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
+            --entrypoint python3 "$RUNTIME_REF" \
             main.py --cpu --quick-test-for-ci
 
       - name: Offline node registration check
         run: |
           set -euo pipefail
-          docker rm -f minimax-h3 >/dev/null 2>&1 || true
-          trap 'docker rm -f minimax-h3 >/dev/null 2>&1 || true' EXIT
-          docker run -d --network none --name minimax-h3 \
-            --entrypoint python3 "$IMAGE" \
+          docker rm -f minimax-h3-verify >/dev/null 2>&1 || true
+          trap 'docker rm -f minimax-h3-verify >/dev/null 2>&1 || true' EXIT
+          docker run -d --network none --name minimax-h3-verify \
+            -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
+            --entrypoint /opt/conda/bin/python3 "$RUNTIME_REF" \
             -u main.py --cpu --listen 0.0.0.0 --port 8188
           ready=false
           for attempt in $(seq 1 90); do
-            code="$(docker exec minimax-h3 curl -s -o /dev/null -w '%{http_code}' \
-              http://localhost:8188/ 2>/dev/null || true)"
+            code="$(docker exec minimax-h3-verify curl -s -o /dev/null \
+              -w '%{http_code}' http://localhost:8188/ 2>/dev/null || true)"
             if [ "$code" = "200" ]; then
               echo "ComfyUI answered with HTTP 200 after ${attempt} checks"
               ready=true
               break
             fi
-            if ! grep -q true <<<"$(docker inspect -f '{{.State.Running}}' minimax-h3)"; then
+            if ! grep -q true <<<"$(docker inspect \
+              -f '{{.State.Running}}' minimax-h3-verify)"; then
               echo "::error::ComfyUI container exited before becoming ready"
-              docker logs minimax-h3
+              docker logs minimax-h3-verify
               exit 1
             fi
             sleep 2
           done
           if [ "$ready" != "true" ]; then
             echo "::error::ComfyUI did not answer with HTTP 200"
-            docker logs minimax-h3
+            docker logs minimax-h3-verify
             exit 1
           fi
-          docker exec minimax-h3 curl -sf http://localhost:8188/object_info \
-            >/tmp/minimax-h3-object-info.json
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
+          docker exec minimax-h3-verify \
+            /opt/conda/bin/python3 /opt/h3/preflight.py
+          docker exec minimax-h3-verify \
+            /opt/conda/bin/python3 /opt/h3/validate_workflows.py
+          docker rm -f minimax-h3-verify
 
-          info = json.loads(Path("/tmp/minimax-h3-object-info.json").read_text())
-          for node in (
-              "EmptyMiniMaxH3LatentAV",
-              "MiniMaxH3ImageToVideo",
-              "MiniMaxH3AddGuide",
-              "MiniMaxH3ReferenceToVideo",
-              "UNETLoader",
-              "CLIPLoader",
-              "VAELoader",
-              "VAEDecode",
-              "VAEDecodeAudio",
-              "CreateVideo",
-              "SaveVideo",
-          ):
-              assert node in info, node
-          required = info["CLIPLoader"]["input"]["required"]
-          assert "minimax" in required["type"][0], required["type"][0]
-          reference = json.dumps(info["MiniMaxH3ReferenceToVideo"]["input"])
-          assert "ref_images" in reference, reference[:200]
-          assert "ref_image_" in reference, reference[:200]
-          print("All MiniMax H3 native nodes are registered")
-          PY
-          docker rm -f minimax-h3
+      - name: Report candidate verification scope
+        if: always()
+        run: |
+          {
+            echo "## video-gen-2:minimax-h3-v1 candidate verification"
+            echo ""
+            echo "- The candidate image was not pulled; only the runtime image was pulled."
+            echo "- Every weight layer was streamed, decompressed and verified against the pinned sizes and SHA-256."
+            echo "- Streamed weights were mounted read-only at /workspace/ComfyUI/models."
+            echo "- CPU and offline validation only."
+            echo "- GPU end-to-end generation, VRAM, audio/video decode and quality were not tested."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  promote:
+    name: Promote the verified candidate
+    needs: [build, verify-candidate]
+    if: ${{ !inputs.cleanup_only && !inputs.verify_published }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      CANDIDATE_DIGEST: ${{ needs.build.outputs.candidate_digest }}
+      RUNTIME_DIGEST: ${{ needs.build.outputs.runtime }}
+      FL2VA_DIGEST: ${{ needs.build.outputs.fl2va }}
+      REF2VA_DIGEST: ${{ needs.build.outputs.ref2va }}
+      TE_DIGEST: ${{ needs.build.outputs.te }}
+      VAE_DIGEST: ${{ needs.build.outputs.vae }}
+      LORAS_DIGEST: ${{ needs.build.outputs.loras }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
+
+      - name: Login to GHCR
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+        run: |
+          set -euo pipefail
+          test -n "$GHCR_PAT"
+          printf '%s' "$GHCR_PAT" | docker login ghcr.io -u slaid099 --password-stdin
+
+      - name: Snapshot unrelated tag digest
+        run: |
+          set -euo pipefail
+          if ! docker buildx imagetools inspect --raw "$LTX_IMAGE" \
+            >/tmp/minimax-h3-ltx.json 2>/tmp/minimax-h3-ltx.err; then
+            echo "::error::$LTX_IMAGE must stay available but cannot be read"
+            cat /tmp/minimax-h3-ltx.err
+            exit 1
+          fi
+          sha256sum /tmp/minimax-h3-ltx.json | cut -d' ' -f1 \
+            >/tmp/minimax-h3-ltx.sha256
+
+      - name: Delete the candidate version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 build/video-gen-2-minimax-h3/cleanup_package_versions.py \
+            --only-tag minimax-h3-v1-candidate | tee /tmp/minimax-h3-candidate-cleanup.json
+
+      - name: Promote the verified manifest
+        env:
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+        run: |
+          set -euo pipefail
+          python3 build/video-gen-2-minimax-h3/merge_minimax_h3.py \
+            --repository slaid099/video-gen-2 \
+            --runtime-tag minimax-h3-runtime \
+            --runtime-digest "$RUNTIME_DIGEST" \
+            --fl2va-tag minimax-h3-fl2va \
+            --fl2va-digest "$FL2VA_DIGEST" \
+            --ref2va-tag minimax-h3-ref2va \
+            --ref2va-digest "$REF2VA_DIGEST" \
+            --te-tag minimax-h3-te \
+            --te-digest "$TE_DIGEST" \
+            --vae-tag minimax-h3-vae \
+            --vae-digest "$VAE_DIGEST" \
+            --loras-tag minimax-h3-loras \
+            --loras-digest "$LORAS_DIGEST" \
+            --target-tag minimax-h3-v1 \
+            --expected-target-digest "$CANDIDATE_DIGEST" \
+            --promote
+
+      - name: Confirm the promoted digest
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect \
+            --format '{{.Manifest.Digest}}' "$FINAL_IMAGE")"
+          if [ "$digest" != "$CANDIDATE_DIGEST" ]; then
+            echo "::error::$FINAL_IMAGE is $digest, expected the verified $CANDIDATE_DIGEST"
+            exit 1
+          fi
+          echo "minimax-h3-v1 now points at the verified manifest $digest"
 
       - name: Delete temporary package versions
         env:
@@ -383,13 +586,15 @@ jobs:
       - name: Confirm final state and unrelated tag
         run: |
           set -euo pipefail
-          docker buildx imagetools inspect "$IMAGE"
+          docker buildx imagetools inspect "$FINAL_IMAGE"
           for reference in \
             ghcr.io/slaid099/video-gen-2:minimax-h3-runtime \
             ghcr.io/slaid099/video-gen-2:minimax-h3-fl2va \
             ghcr.io/slaid099/video-gen-2:minimax-h3-ref2va \
             ghcr.io/slaid099/video-gen-2:minimax-h3-te \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-vae; do
+            ghcr.io/slaid099/video-gen-2:minimax-h3-vae \
+            ghcr.io/slaid099/video-gen-2:minimax-h3-loras \
+            ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate; do
             if docker buildx imagetools inspect "$reference" >/dev/null 2>&1; then
               echo "::error::$reference still resolves after cleanup"
               exit 1
@@ -405,7 +610,7 @@ jobs:
           current="$(sha256sum /tmp/minimax-h3-ltx.current.json | cut -d' ' -f1)"
           previous="$(cat /tmp/minimax-h3-ltx.sha256)"
           if [ "$current" != "$previous" ]; then
-            echo "::error::ltx-2.5 digest changed: $previous -> $current"
+            echo "::error::ltx-2.5 digest changed during promotion"
             exit 1
           fi
           python3 - <<'PY'
@@ -415,13 +620,7 @@ jobs:
           summary = json.loads(Path("/tmp/minimax-h3-cleanup.json").read_text().strip().splitlines()[-1])
           assert summary["verified"] is True, summary
           assert summary["final_present"] is True, summary
-          assert summary["deleted"] == [
-              "minimax-h3-runtime",
-              "minimax-h3-fl2va",
-              "minimax-h3-ref2va",
-              "minimax-h3-te",
-              "minimax-h3-vae",
-          ], summary
+          assert summary["final_digest"], summary
           print("Cleanup summary is verified:", summary["final_digest"])
           PY
           echo "Final image, ltx-2.5 and cleanup state confirmed"
@@ -432,12 +631,14 @@ jobs:
           {
             echo "## video-gen-2:minimax-h3-v1"
             echo ""
-            echo "CPU and offline validation only."
-            echo "GPU end-to-end generation, VRAM, audio/video decode and quality were not tested."
+            echo "- The candidate was verified by streamed weight checks before the tag moved."
+            echo "- The final image was not pulled on the runner."
+            echo "- CPU and offline validation only."
+            echo "- GPU end-to-end generation, VRAM, audio/video decode and quality were not tested."
           } >>"$GITHUB_STEP_SUMMARY"
 
   verify-published:
-    name: Verify published minimax-h3-v1 without a full pull
+    name: Verify a published minimax-h3 tag without a full pull
     needs: test
     if: ${{ inputs.verify_published }}
     runs-on: ubuntu-latest
@@ -447,6 +648,7 @@ jobs:
       packages: read
     env:
       WEIGHTS_DIR: /tmp/minimax-h3-weights
+      TARGET_TAG: ${{ inputs.target_tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -482,7 +684,7 @@ jobs:
           set -euo pipefail
           args=(
             --repository slaid099/video-gen-2
-            --target-tag minimax-h3-v1
+            --target-tag "$TARGET_TAG"
             --verify-published
           )
           if [ -n "$EXPECTED_FINAL_DIGEST" ]; then
@@ -514,7 +716,7 @@ jobs:
           set -euo pipefail
           args=(
             --repository slaid099/video-gen-2
-            --target-tag minimax-h3-v1
+            --target-tag "$TARGET_TAG"
             --weights-dir "$WEIGHTS_DIR"
           )
           if [ -n "$EXPECTED_FINAL_DIGEST" ]; then
@@ -540,7 +742,7 @@ jobs:
           docker run --rm --network none \
             -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
             --entrypoint python3 "$RUNTIME_REF" \
-            /usr/local/bin/verify_image.py
+            /opt/h3/verify_image.py
 
       - name: Offline ComfyUI quick test
         run: |
@@ -559,7 +761,7 @@ jobs:
           trap 'docker rm -f minimax-h3-verify >/dev/null 2>&1 || true' EXIT
           docker run -d --network none --name minimax-h3-verify \
             -v "$WEIGHTS_DIR:/workspace/ComfyUI/models:ro" \
-            --entrypoint python3 "$RUNTIME_REF" \
+            --entrypoint /opt/conda/bin/python3 "$RUNTIME_REF" \
             -u main.py --cpu --listen 0.0.0.0 --port 8188
           ready=false
           for attempt in $(seq 1 90); do
@@ -586,42 +788,20 @@ jobs:
           docker exec minimax-h3-verify curl -sf \
             http://localhost:8188/object_info \
             >/tmp/minimax-h3-object-info.json
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          info = json.loads(Path("/tmp/minimax-h3-object-info.json").read_text())
-          for node in (
-              "EmptyMiniMaxH3LatentAV",
-              "MiniMaxH3ImageToVideo",
-              "MiniMaxH3AddGuide",
-              "MiniMaxH3ReferenceToVideo",
-              "UNETLoader",
-              "CLIPLoader",
-              "VAELoader",
-              "VAEDecode",
-              "VAEDecodeAudio",
-              "CreateVideo",
-              "SaveVideo",
-          ):
-              assert node in info, node
-          required = info["CLIPLoader"]["input"]["required"]
-          assert "minimax" in required["type"][0], required["type"][0]
-          reference = json.dumps(info["MiniMaxH3ReferenceToVideo"]["input"])
-          assert "ref_images" in reference, reference[:200]
-          assert "ref_image_" in reference, reference[:200]
-          print("All MiniMax H3 native nodes are registered")
-          PY
+          docker exec minimax-h3-verify \
+            /opt/conda/bin/python3 /opt/h3/preflight.py
+          docker exec minimax-h3-verify \
+            /opt/conda/bin/python3 /opt/h3/validate_workflows.py
           docker rm -f minimax-h3-verify
 
       - name: Report recovery verification scope
         if: always()
         run: |
           {
-            echo "## video-gen-2:minimax-h3-v1 recovery verification"
+            echo "## video-gen-2:minimax-h3 recovery verification"
             echo ""
             echo "- Read-only verification: no build, push, merge or package deletion."
-            echo "- The final image was not pulled; its weight layers were streamed, verified and extracted."
+            echo "- The target image was not pulled; its weight layers were streamed, verified and extracted."
             echo "- Only the runtime image was pulled; streamed weights were mounted read-only at /workspace/ComfyUI/models."
             echo "- CPU and offline validation only."
             echo "- GPU end-to-end generation, VRAM, audio/video decode and quality were not tested."
@@ -646,9 +826,9 @@ jobs:
         run: |
           set -euo pipefail
           if ! docker buildx imagetools inspect --raw \
-            ghcr.io/slaid099/video-gen-2:ltx-2.5 \
+            "$LTX_IMAGE" \
             >/tmp/minimax-h3-ltx.json 2>/tmp/minimax-h3-ltx.err; then
-            echo "::error::video-gen-2:ltx-2.5 must stay available but cannot be read"
+            echo "::error::$LTX_IMAGE must stay available but cannot be read"
             cat /tmp/minimax-h3-ltx.err
             exit 1
           fi
@@ -671,7 +851,9 @@ jobs:
             ghcr.io/slaid099/video-gen-2:minimax-h3-fl2va \
             ghcr.io/slaid099/video-gen-2:minimax-h3-ref2va \
             ghcr.io/slaid099/video-gen-2:minimax-h3-te \
-            ghcr.io/slaid099/video-gen-2:minimax-h3-vae; do
+            ghcr.io/slaid099/video-gen-2:minimax-h3-vae \
+            ghcr.io/slaid099/video-gen-2:minimax-h3-loras \
+            ghcr.io/slaid099/video-gen-2:minimax-h3-v1-candidate; do
             if docker buildx imagetools inspect "$reference" >/dev/null 2>&1; then
               echo "::error::$reference still resolves after cleanup"
               exit 1
@@ -711,7 +893,7 @@ jobs:
             echo "## video-gen-2 temporary version cleanup"
             echo ""
             echo "- Cleanup-only dispatch: no build, push, pull or smoke test."
-            echo "- Temporary tags \`minimax-h3-{runtime,fl2va,ref2va,te,vae}\`: absent."
+            echo "- Temporary tags \`minimax-h3-{runtime,fl2va,ref2va,te,vae,loras}\` and \`minimax-h3-v1-candidate\`: absent."
             echo "- Final tag \`minimax-h3-v1\` and unrelated \`ltx-2.5\`: preserved."
             echo "- \`latest\`: absent."
           } >>"$GITHUB_STEP_SUMMARY"
