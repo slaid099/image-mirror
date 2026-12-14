@@ -532,12 +532,12 @@ def load_config(args, environ=None):
     if not str(args.out).strip():
         raise ConfigError("--out must not be empty")
     jobs = None
-    if args.jobs:
+    if args.jobs is not None:
         jobs = load_jobs(args.jobs)
     reference_suffix = None
     reference_sha256 = None
     reference_data = None
-    if args.reference:
+    if args.reference is not None:
         reference_data, reference_suffix, reference_sha256 = load_reference(
             scenario, Path(args.reference).expanduser()
         )

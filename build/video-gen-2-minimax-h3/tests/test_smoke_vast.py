@@ -586,6 +586,19 @@ class JobsConfigTest(unittest.TestCase):
             self.assertEqual(client.create_calls, 0)
             self.assertEqual(client.list_calls, 0)
 
+    def test_an_empty_jobs_value_is_rejected_before_vast(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeVast()
+            with self.assertRaisesRegex(
+                smoke_vast.ConfigError, "cannot read the --jobs file"
+            ):
+                smoke_vast.run_smoke(
+                    make_args(tmp, jobs=""),
+                    {"VAST_API_KEY": API_KEY}, client,
+                )
+            self.assertEqual(client.create_calls, 0)
+            self.assertEqual(client.list_calls, 0)
+
 
 class ReferenceConfigTest(unittest.TestCase):
     """--reference is read once, full only, and never re-encoded locally."""
@@ -639,6 +652,27 @@ class ReferenceConfigTest(unittest.TestCase):
                         )
                     self.assertIn(message, str(raised.exception))
                     self.assertNotIn(str(Path(tmp)), str(raised.exception))
+
+    def test_an_empty_reference_value_never_falls_back_to_the_gradient(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = (
+                ("full", "PNG, JPEG or WebP"),
+                ("lite", "only allowed with --scenario full"),
+            )
+            for scenario, message in cases:
+                with self.subTest(scenario=scenario):
+                    client = FakeVast()
+                    with self.assertRaisesRegex(
+                        smoke_vast.ConfigError, message
+                    ):
+                        smoke_vast.run_smoke(
+                            make_args(
+                                tmp, scenario=scenario, reference=""
+                            ),
+                            {"VAST_API_KEY": API_KEY}, client,
+                        )
+                    self.assertEqual(client.create_calls, 0)
+                    self.assertEqual(client.list_calls, 0)
 
 
 class OfferTest(unittest.TestCase):
