@@ -182,15 +182,21 @@ Two images share one runtime and one build workflow,
 | `full` | `minimax-h3-v1` | 9 (T2V/I2V/R2V) | 16 | 80,323,193,368 | 12 | 33 (21 runtime) |
 | `lite` | `minimax-h3-lite-v1` | 6 (T2V/I2V) | 11 | 55,440,427,752 | 9 | 30 (21 runtime) |
 
-No `latest` tag. The current Full manifest is
+No `latest` tag. The published manifests are Full
+`sha256:523f01e3173721606dee606a58542a979845bf3cfe1cf636e0d943b915830266`
+on `minimax-h3-v1` and Lite
+`sha256:e2a81f1c31ca8cd0a6da1d5eb17dee4508921a786d6d88c6812627d7ac2f6061`
+on `minimax-h3-lite-v1`, both cold-start verified on Vast.ai (see
+[Published release](#published-release)). The previous Full manifest
 `sha256:77aab7f4b2a749a8eca60bd65933b970aad79fe8217e879a2ee6fd99e9ffff20`
 (the runtime-only rebuild that put the 20-step presets on the 1344×768 audio
-baseline). The ones before it,
+baseline), and the ones before it,
 `sha256:ee433771250008e3942025495fe94502f6ebb41d68d7115ce14442df59074d22`
 and
 `sha256:463929b37e1661a491a9a9a5ea1a221223c3625a314bcc7fac6741389dcf1eb2`,
-are untagged and stay pullable by digest for rollback. This issue does not
-rebuild or move the published Full tag.
+are untagged and stay pullable by digest for rollback. Both final tags are
+never overwritten: a later release builds, verifies and promotes a new
+candidate digest instead.
 
 - The runtime is shared: `pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime`,
   ComfyUI `d7ccaa84794dd08136aaa27cb9ca005f64444fa9` (v0.47.4), torch
@@ -306,14 +312,54 @@ python3 build/video-gen-2-minimax-h3/smoke_vast.py \
 
 `lite` removes only the audio branch of `video_minimax_h3_t2v_8.json` and
 requires 124 frames without audio. `full` keeps the audio graph of
-`video_minimax_h3_r2v_8.json`, uploads a generated 544x960 gradient PNG and
-requires 124 frames with audio. The manifest records the image, digest,
-scenario, prompt, seed, prompt/offer/instance ids, frames, audio, SHA-256,
-size, boot time and wall time. The tool refuses a malformed digest, a disk
-below 200 GB, a missing SSH key or API key, a busy tunnel port and any live
-instance labelled `h3-smoke` before creating a new one. Cleanup is confirmed
-through `GET /api/v1/instances/`; a still-visible instance after six attempts
-fails the run and prints its id.
+`video_minimax_h3_r2v_8.json`, uploads `--reference` (any PNG/JPEG/WebP; the
+graph passes it through `ref_image_size: match`, so a 2304×4096 source is
+downscaled natively to 544×960 and never resized locally) and requires 124
+frames with audio. `--jobs` takes a JSON array of `{"prompt", "seed"}` objects
+and renders every entry in order on the same instance, with one graph, MP4 and
+manifest entry per job; without it the run is the single preset job. The
+manifest records the image, digest, scenario, per-job prompt, seed,
+prompt/filename ids, frames, audio, SHA-256 and size, plus the offer and
+instance ids, boot time and wall time. The tool refuses a malformed digest, a
+disk below 200 GB, a missing SSH key or API key, a busy tunnel port and any
+live instance labelled `h3-smoke` before creating a new one. Cleanup is
+confirmed through `GET /api/v1/instances/`; a still-visible instance after six
+attempts fails the run and prints its id.
+
+The market search in the tool orders by `dph_total`, which ignores disk and
+traffic, so a pinned `--offer-id` still needs the cost gate from the
+`vast-gpu` skill. A rented offer whose `inet_down` is 0 Mbit/s never starts
+pulling: its instance reports no status for many minutes while SSH stays
+refused. Check `inet_down`, `inet_down_cost` and the GPU+disk hourly rate
+before renting, and destroy a host that shows no layer progress.
+
+### Published release
+
+| Profile | Tag | Manifest digest |
+|---|---|---|
+| Full | `minimax-h3-v1` | `sha256:523f01e3173721606dee606a58542a979845bf3cfe1cf636e0d943b915830266` |
+| Lite | `minimax-h3-lite-v1` | `sha256:e2a81f1c31ca8cd0a6da1d5eb17dee4508921a786d6d88c6812627d7ac2f6061` |
+
+Both were promoted through the guarded recovery path with the streamed layer
+check: Full in run `49286958497` (candidate then deleted, the previous
+`sha256:77aab7f4…` stays pullable for rollback), Lite in run `49363102524`.
+The Lite promote ran only after the Full cold-start smoke passed, and the Full
+tag was re-read unchanged afterwards. Temporary group and candidate tags are
+gone; the package holds exactly the two final tags.
+
+Cold-start evidence, both profiles on one paid instance per run with two jobs:
+
+| Profile | Offer | GPU | Instance | Boot | Wall | Jobs | Artifacts |
+|---|---|---|---|---|---|---|---|
+| Full | `60057411` Japan | A100 PCIE 80 GB | `65872443` | 2126 s | 2584 s | 2 R2V, 124 frames, audio | `a63f6eaf…` / `2d0cba7c…` |
+| Lite | `65864714` UAE | A100 SXM4 80 GB | `65887564` | 2481 s | 2845 s | 2 T2V, 124 frames, silent | `0d2624d5…` / `0b9a3818…` |
+
+Every MP4 passed a full remote PyAV decode at 544×960, 24 fps, 124 frames, and
+its size matched the manifest. Both instances were destroyed in `finally` and
+`GET /api/v1/instances/` returned none; the release spent $0.731884 on three
+paid instances (a first Lite attempt lost its second prompt when ComfyUI
+restarted after the first video, and the rerun passed). MP4, `manifest.json`
+and the posted graphs stay outside the repository in `/tmp/h3-smoke/{full,lite}`.
 
 The paid live run belongs to the release issue, never CI. Offline tests mock
 Vast, SSH, HTTP and subprocess:
