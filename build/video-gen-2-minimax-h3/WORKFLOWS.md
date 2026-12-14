@@ -132,15 +132,66 @@ audio track. `full` runs `video_minimax_h3_r2v_8.json`, uploads a generated
 reference sent to Vast.ai is always `--image@--digest`, so a mutable tag alone
 is never enough.
 
-Artifacts in `--out`: the native MP4, `manifest.json`, `instance.json` (written
-immediately after creation for emergency recovery) and diagnostics such as
-`prompt_error.json`, `history_error.json` or `failure.json`. A busy local
-`--http-port`, a live instance labelled `h3-smoke`, a malformed digest or a
-disk below 200 GB are rejected before a new instance is created. The tool
-destroys the instance on success, generation error, timeout, HTTP error, SSH
-failure and interruption, and confirms its absence through
-`GET /api/v1/instances/`; if it is still visible after six delete attempts the
-run fails and prints the instance id.
+### Several creatives on one instance
+
+`--jobs` takes a JSON array of `{"prompt": ..., "seed": ...}` objects (a
+non-empty array; a non-empty prompt and a non-negative integer seed per entry).
+Every entry is submitted in order over the same SSH tunnel and the same boot,
+so two creatives cost one rental instead of two:
+
+```bash
+cat > /tmp/h3-full-jobs.json <<'JSON'
+[
+  {"prompt": "The woman in <Picture 1> walks through a sunlit living room, natural motion.", "seed": 11},
+  {"prompt": "The woman in <Picture 1> cooks in a warm kitchen, natural motion.", "seed": 12}
+]
+JSON
+
+python3 build/video-gen-2-minimax-h3/smoke_vast.py \
+  --scenario full \
+  --digest sha256:<full manifest digest> \
+  --ssh-key ~/.ssh/id_ed25519 \
+  --out /tmp/h3-smoke-full \
+  --jobs /tmp/h3-full-jobs.json \
+  --reference /path/to/reference-woman.png
+```
+
+`--reference` accepts a PNG, JPEG or WebP and is only valid for `full`. It is
+uploaded once through `/upload/image` and the same uploaded name is wired into
+`LoadImage` of every job. The bytes are sent unchanged: there is no local
+resize or crop, because `MiniMaxH3ReferenceToVideo` scales the reference to the
+canvas itself with `ref_image_size=match`. Without `--reference` the generated
+gradient PNG remains the fallback. `lite` rejects `--reference`, keeps its
+silent T2V graph and its `SaveVideo` filename prefix per job.
+
+A job may only replace the prompt, the seed, the filename prefix and, for
+`full`, the shared reference name; every other preset field and every link
+stays as checked in. Each job writes its own `graph_<NN>.json` and
+`native_<scenario>_<NN>.mp4` (`01`, `02`, ...), whose `filename_prefix` carries
+the run id and the job number, and each MP4 is downloaded through its own
+`/history`/`/view` record and fully decoded remotely with exactly 124 frames
+and the scenario's audio expectation.
+
+With `--jobs` the manifest keeps the common `image`, `digest`, `scenario`,
+`offer_id`, `instance_id`, `boot_s`, `wall_s` (plus `reference_sha256` when a
+reference was uploaded) and adds a `jobs` array in submission order; each entry
+holds `prompt`, `seed`, `prompt_id`, `filename_prefix`, `file`,
+`decoded_frames`, `has_audio`, `sha256` and `bytes`. Without `--jobs` the tool
+still runs the single preset prompt and `SMOKE_SEED`, keeps
+`native_<scenario>.mp4` and writes the original flat manifest.
+
+Artifacts in `--out`: the native MP4(s), their graph file(s), `manifest.json`,
+`instance.json` (written immediately after creation for emergency recovery) and
+diagnostics such as `prompt_error.json`, `history_error.json` or
+`failure.json`. A busy local `--http-port`, a live instance labelled `h3-smoke`,
+a malformed digest, an invalid jobs or reference file or a disk below 200 GB
+are rejected before a new instance is created. The tool destroys the instance
+once on success, job error, timeout, HTTP error, SSH failure and interruption,
+and confirms its absence through `GET /api/v1/instances/`; a failed second job
+keeps the first MP4 and the diagnostics, and an instance still visible after
+six delete attempts fails the run and prints its instance id. The `--jobs` and
+`--reference` paths and every secret stay out of the graphs, the manifest and
+the log.
 
 The paid run is a separate release step. The offline suite only mocks Vast,
 SSH, HTTP and subprocess:

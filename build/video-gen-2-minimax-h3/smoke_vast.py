@@ -14,9 +14,19 @@ Two scenarios cover the published profiles:
     request, so the result must have no audio track.
 
 ``full``
-    ``video_minimax_h3_r2v_8.json`` with a generated gradient PNG uploaded to
-    ComfyUI and wired into ``LoadImage``, so the result keeps audio and uses
-    the R2V reference path.
+    ``video_minimax_h3_r2v_8.json`` with a generated gradient PNG, or the
+    ``--reference`` image, uploaded to ComfyUI and wired into ``LoadImage``, so
+    the result keeps audio and uses the R2V reference path.
+
+One run may generate several creatives without renting a second instance:
+``--jobs`` takes a JSON array of ``{"prompt": ..., "seed": ...}`` objects that
+are submitted in order over the same SSH tunnel and the same boot. Every job
+keeps the preset except for the allowed prompt, seed, filename-prefix and
+reference-name substitutions, gets its own graph file and MP4, and is verified
+with the same remote PyAV decode. ``--reference`` replaces the generated
+gradient with a PNG, JPEG or WebP for the ``full`` scenario; it is uploaded
+once and the 2304x4096 native reference is never resized locally, because the
+R2V node scales it to the canvas itself.
 
 The API key is read from ``VAST_API_KEY`` only. It is never printed, stored in
 the manifest or included in an error message. SSH is only used to wait for the
@@ -75,6 +85,13 @@ TUNNEL_TIMEOUT_S = 30
 REMOTE_PYTHON = "/opt/conda/bin/python3"
 SMOKE_SEED = 424242
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+REFERENCE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
+REFERENCE_CONTENT_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
 
 SCENARIOS = ("lite", "full")
 PRESET_FILES = {
@@ -181,6 +198,10 @@ class Config:
     out: Path
     seed: int
     prompt: str
+    jobs: tuple["Job", ...] | None = None
+    reference_suffix: str | None = None
+    reference_sha256: str | None = None
+    reference_data: bytes | None = field(default=None, repr=False)
 
     @property
     def image_ref(self):
@@ -189,10 +210,23 @@ class Config:
 
 
 @dataclass(frozen=True)
+class Job:
+    """One prompt/seed generation of a run; ``index`` starts at one."""
+
+    index: int
+    prompt: str
+    seed: int
+
+
+@dataclass(frozen=True)
 class Generation:
     """The verified generation result that a manifest records."""
 
+    prompt: str
+    seed: int
     prompt_id: str
+    filename_prefix: str
+    file: str
     decoded_frames: int
     has_audio: bool
     sha256: str
@@ -310,6 +344,20 @@ def build_parser():
         "--out", required=True,
         help="artifact directory: MP4, manifest.json, instance.json, diagnostics",
     )
+    parser.add_argument(
+        "--jobs", default=None, metavar="PATH",
+        help=(
+            "JSON array of {\"prompt\": string, \"seed\": integer} objects; "
+            "every entry is generated in order on the same instance"
+        ),
+    )
+    parser.add_argument(
+        "--reference", default=None, metavar="PATH",
+        help=(
+            "PNG/JPEG/WebP reference for --scenario full; uploaded once and "
+            "used by every job"
+        ),
+    )
     return parser
 
 
@@ -353,6 +401,84 @@ def read_public_key(private_key):
             f"place {public_path.name} next to the private key"
         )
     return text
+
+
+def load_jobs(path):
+    """Read and validate the ``--jobs`` array before any Vast.ai call.
+
+    The message never repeats the local path, so a failed preflight does not
+    leak the developer's filesystem into logs or CI output.
+    """
+    source = Path(path).expanduser()
+    try:
+        raw = source.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(
+            f"cannot read the --jobs file: {exc.strerror or exc}"
+        ) from None
+    except UnicodeDecodeError:
+        raise ConfigError("the --jobs file is not UTF-8 text") from None
+    try:
+        document = json.loads(raw)
+    except ValueError as exc:
+        raise ConfigError(f"the --jobs file is not JSON: {exc}") from None
+    if not isinstance(document, list):
+        raise ConfigError("the --jobs file must contain a JSON array")
+    if not document:
+        raise ConfigError("the --jobs array must not be empty")
+    jobs = []
+    for index, item in enumerate(document, start=1):
+        if not isinstance(item, dict):
+            raise ConfigError(f"--jobs entry {index} is not an object")
+        prompt = item.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ConfigError(
+                f"--jobs entry {index} needs a non-empty prompt string"
+            )
+        seed = item.get("seed")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ConfigError(
+                f"--jobs entry {index} needs an integer seed, got {seed!r}"
+            )
+        if seed < 0:
+            raise ConfigError(
+                f"--jobs entry {index} has a negative seed {seed}"
+            )
+        jobs.append(Job(index=index, prompt=prompt, seed=seed))
+    return tuple(jobs)
+
+
+def load_reference(scenario, path):
+    """Read the ``--reference`` bytes once; only the full scenario may use it.
+
+    The bytes are never resized or re-encoded here: the native R2V node scales
+    the image to the canvas itself with ``ref_image_size=match``.
+    """
+    if scenario != "full":
+        raise ConfigError(
+            "--reference is only allowed with --scenario full; lite runs a "
+            "text-to-video graph without an image"
+        )
+    source = Path(path).expanduser()
+    suffix = source.suffix.lower()
+    if suffix not in REFERENCE_SUFFIXES:
+        raise ConfigError(
+            "--reference must be a PNG, JPEG or WebP file, got "
+            f"{source.suffix or 'no file extension'!r}"
+        )
+    try:
+        data = source.read_bytes()
+    except FileNotFoundError:
+        raise ConfigError("the --reference file does not exist") from None
+    except IsADirectoryError:
+        raise ConfigError("the --reference path is a directory") from None
+    except OSError as exc:
+        raise ConfigError(
+            f"cannot read the --reference file: {exc.strerror or exc}"
+        ) from None
+    if not data:
+        raise ConfigError("the --reference file is empty")
+    return data, suffix, hashlib.sha256(data).hexdigest()
 
 
 def load_config(args, environ=None):
@@ -405,6 +531,16 @@ def load_config(args, environ=None):
     out = Path(args.out).expanduser()
     if not str(args.out).strip():
         raise ConfigError("--out must not be empty")
+    jobs = None
+    if args.jobs:
+        jobs = load_jobs(args.jobs)
+    reference_suffix = None
+    reference_sha256 = None
+    reference_data = None
+    if args.reference:
+        reference_data, reference_suffix, reference_sha256 = load_reference(
+            scenario, Path(args.reference).expanduser()
+        )
     return Config(
         scenario=scenario,
         digest=digest,
@@ -420,7 +556,23 @@ def load_config(args, environ=None):
         out=out,
         seed=SMOKE_SEED,
         prompt=SCENARIO_PROMPTS[scenario],
+        jobs=jobs,
+        reference_suffix=reference_suffix,
+        reference_sha256=reference_sha256,
+        reference_data=reference_data,
     )
+
+
+def plan_jobs(config):
+    """Return the ordered jobs; a legacy run is the single preset job."""
+    if config.jobs is not None:
+        return tuple(config.jobs)
+    return (Job(index=1, prompt=config.prompt, seed=config.seed),)
+
+
+def is_multi_job(config):
+    """Return whether the run was started with ``--jobs``."""
+    return config.jobs is not None
 
 
 def ensure_port_free(port):
@@ -1077,14 +1229,16 @@ def make_reference_png(width=544, height=960):
     )
 
 
-def upload_reference(base_url, png, filename="h3_smoke_ref.png"):
-    """Upload the generated PNG to ComfyUI and return its LoadImage name."""
+def upload_reference(
+    base_url, data, filename="h3_smoke_ref.png", content_type="image/png",
+):
+    """Upload one reference image to ComfyUI and return its LoadImage name."""
     boundary = f"----h3smoke{uuid.uuid4().hex}"
     head = (
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="image"; '
         f'filename="{filename}"\r\n'
-        "Content-Type: image/png\r\n\r\n"
+        f"Content-Type: {content_type}\r\n\r\n"
     ).encode()
     tail = (
         f"\r\n--{boundary}\r\n"
@@ -1095,7 +1249,7 @@ def upload_reference(base_url, png, filename="h3_smoke_ref.png"):
     ).encode()
     try:
         _status, body, _headers = http_request(
-            "POST", f"{base_url}/upload/image", data=head + png + tail,
+            "POST", f"{base_url}/upload/image", data=head + data + tail,
             headers={
                 "Content-Type": f"multipart/form-data; boundary={boundary}",
             },
@@ -1311,9 +1465,9 @@ def download_video(base_url, record):
     return data
 
 
-def save_video(directory, data, scenario):
+def save_video(directory, data, scenario, suffix=""):
     """Save the downloaded MP4 and return its path and local SHA-256."""
-    path = Path(directory) / f"native_{scenario}.mp4"
+    path = Path(directory) / f"native_{scenario}{suffix}.mp4"
     path.write_bytes(data)
     return path, hashlib.sha256(data).hexdigest()
 
@@ -1378,37 +1532,66 @@ def decode_remote(config, instance, video, expected_audio, timeout=900):
     }
 
 
-def generate_video(config, base_url, instance, deadline):
-    """Upload the reference when needed, run the graph and verify the MP4."""
-    Path(config.out).mkdir(parents=True, exist_ok=True)
-    image_name = None
-    if config.scenario == "full":
-        png = make_reference_png(
+def prepare_reference(config, base_url, run_id):
+    """Upload the run's reference image once and return its LoadImage name.
+
+    The generated gradient stays the fallback for the full scenario without
+    ``--reference``. A user reference is uploaded byte for byte: no local
+    resize, crop or re-encode happens here, and its local path never reaches
+    the graph, the manifest or a log line.
+    """
+    data = config.reference_data
+    suffix = config.reference_suffix or ".png"
+    if data is None:
+        data = make_reference_png(
             preset_rule("full")["width"], preset_rule("full")["height"]
         )
-        (config.out / "reference.png").write_bytes(png)
-        image_name = upload_reference(base_url, png)
-        log(f"reference image uploaded as {image_name}")
-    run_id = uuid.uuid4().hex[:10]
-    filename_prefix = f"video/h3_smoke_{config.scenario}_{run_id}"
+        (Path(config.out) / "reference.png").write_bytes(data)
+        filename = "h3_smoke_ref.png"
+    else:
+        filename = f"h3_smoke_ref_{run_id}{suffix}"
+    image_name = upload_reference(
+        base_url, data, filename=filename,
+        content_type=REFERENCE_CONTENT_TYPES[suffix],
+    )
+    log(f"reference image uploaded as {image_name}")
+    return image_name
+
+
+def job_prefix(config, job, run_id, multi):
+    """Return the SaveVideo prefix that is unique to this job and run."""
+    stem = f"_{job.index:02d}" if multi else ""
+    return f"video/h3_smoke_{config.scenario}_{run_id}{stem}"
+
+
+def generate_job(
+    config, base_url, instance, deadline, job, image_name, run_id, multi,
+):
+    """Submit one job over the shared tunnel and verify its own MP4."""
+    stem = f"_{job.index:02d}" if multi else ""
+    filename_prefix = job_prefix(config, job, run_id, multi)
     graph = build_graph(
-        config.scenario, config.prompt, config.seed, filename_prefix,
+        config.scenario, job.prompt, job.seed, filename_prefix,
         image_name=image_name,
     )
-    write_json(config.out, "graph.json", graph)
+    write_json(config.out, f"graph{stem}.json", graph)
     save_id, _save = _single_node(graph, "SaveVideo")
     prompt_id = submit_prompt(base_url, graph, config.out)
     log(f"prompt {prompt_id} queued")
     entry = wait_for_history(base_url, prompt_id, deadline, config.out)
     record = find_video_output(entry, save_id, config.out)
     data = download_video(base_url, record)
-    _path, sha256 = save_video(config.out, data, config.scenario)
+    path, sha256 = save_video(config.out, data, config.scenario, stem)
     log(f"downloaded {len(data)} bytes, sha256 {sha256}")
     decoded = decode_remote(
         config, instance, data, SCENARIO_AUDIO[config.scenario]
     )
     return Generation(
+        prompt=job.prompt,
+        seed=job.seed,
         prompt_id=prompt_id,
+        filename_prefix=filename_prefix,
+        file=path.name,
         decoded_frames=decoded["decoded_frames"],
         has_audio=decoded["has_audio"],
         sha256=sha256,
@@ -1416,8 +1599,67 @@ def generate_video(config, base_url, instance, deadline):
     )
 
 
-def render_manifest(config, generation, offer_id, instance_id, boot_s, wall_s):
-    """Build the manifest without any secret or environment value."""
+def generate_video(config, base_url, instance, deadline):
+    """Run every job of the run in order on the one rented instance."""
+    Path(config.out).mkdir(parents=True, exist_ok=True)
+    jobs = plan_jobs(config)
+    multi = is_multi_job(config)
+    run_id = uuid.uuid4().hex[:10]
+    image_name = None
+    if config.scenario == "full":
+        image_name = prepare_reference(config, base_url, run_id)
+    generations = []
+    for job in jobs:
+        ensure_deadline(deadline, f"job {job.index} of {len(jobs)} to start")
+        if multi:
+            log(f"job {job.index}/{len(jobs)}: seed {job.seed}")
+        generations.append(generate_job(
+            config, base_url, instance, deadline, job, image_name, run_id,
+            multi,
+        ))
+    return generations
+
+
+def render_manifest(config, generations, offer_id, instance_id, boot_s,
+                    wall_s):
+    """Build the manifest without any secret or local path.
+
+    A legacy run keeps the original flat keys; ``--jobs`` writes one record per
+    generation under ``jobs`` in the order the jobs were submitted.
+    """
+    jobs = plan_jobs(config)
+    if len(generations) != len(jobs):
+        raise SmokeError(
+            f"{len(generations)} generation result(s) for {len(jobs)} job(s)"
+        )
+    if config.jobs is not None:
+        payload = {
+            "image": config.image,
+            "digest": config.digest,
+            "scenario": config.scenario,
+            "offer_id": offer_id,
+            "instance_id": instance_id,
+            "boot_s": round(max(0.0, boot_s), 3),
+            "wall_s": round(max(0.0, wall_s), 3),
+        }
+        if config.reference_sha256:
+            payload["reference_sha256"] = config.reference_sha256
+        payload["jobs"] = [
+            {
+                "prompt": generation.prompt,
+                "seed": generation.seed,
+                "prompt_id": generation.prompt_id,
+                "filename_prefix": generation.filename_prefix,
+                "file": generation.file,
+                "decoded_frames": generation.decoded_frames,
+                "has_audio": generation.has_audio,
+                "sha256": generation.sha256,
+                "bytes": generation.size,
+            }
+            for generation in generations
+        ]
+        return payload
+    generation = generations[0]
     return {
         "image": config.image,
         "digest": config.digest,
@@ -1528,12 +1770,12 @@ def _run_lifecycle(config, client):
         boot_s = _now() - created_at
         log(f"boot took {boot_s:.1f}s")
         stage = "generate"
-        generation = generate_video(config, tunnel.base_url, instance,
-                                    ttl_deadline)
+        generations = generate_video(config, tunnel.base_url, instance,
+                                     ttl_deadline)
         ensure_deadline(ttl_deadline, "the overall TTL")
         stage = "manifest"
         manifest = render_manifest(
-            config, generation, offer_id, instance_id, boot_s,
+            config, generations, offer_id, instance_id, boot_s,
             _now() - started,
         )
         write_json(out, "manifest.json", manifest)

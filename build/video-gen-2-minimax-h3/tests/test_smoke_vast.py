@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -29,6 +30,7 @@ DIGEST = "sha256:" + "a" * 64
 API_KEY = "test-vast-key"
 PUBLIC_KEY = "ssh-ed25519 AAAATEST smoke@test"
 MP4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 64
+MP4_B = b"\x00\x00\x00\x18ftypisom" + b"\x01" * 64
 INSTANCE = {
     "id": 77,
     "ssh_host": "203.0.113.10",
@@ -41,6 +43,14 @@ MANIFEST_KEYS = {
     "image", "digest", "scenario", "prompt", "seed", "prompt_id",
     "offer_id", "instance_id", "decoded_frames", "has_audio", "sha256",
     "bytes", "boot_s", "wall_s",
+}
+JOB_MANIFEST_KEYS = {
+    "image", "digest", "scenario", "offer_id", "instance_id", "boot_s",
+    "wall_s", "jobs",
+}
+JOB_KEYS = {
+    "prompt", "seed", "prompt_id", "filename_prefix", "file",
+    "decoded_frames", "has_audio", "sha256", "bytes",
 }
 
 
@@ -67,6 +77,8 @@ def make_args(directory, **overrides):
         "ttl_min": 175,
         "http_port": 18188,
         "out": str(Path(directory) / "out"),
+        "jobs": None,
+        "reference": None,
     }
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -76,6 +88,44 @@ def make_config(directory, **overrides):
     """Return a validated Config without touching Vast.ai."""
     args = make_args(directory, **overrides)
     return smoke_vast.load_config(args, {"VAST_API_KEY": API_KEY})
+
+
+def write_jobs(directory, jobs, name="jobs.json"):
+    """Write a --jobs array and return its path."""
+    path = Path(directory) / name
+    path.write_text(
+        jobs if isinstance(jobs, str) else json.dumps(jobs),
+        encoding="utf-8",
+    )
+    return path
+
+
+def write_reference(
+    directory, name="reference.png", data=b"\x89PNG\r\n\x1a\nref",
+):
+    """Write a fake reference file and return its path."""
+    path = Path(directory) / name
+    path.write_bytes(data)
+    return path
+
+
+def make_generation(
+    prompt="a calm walk", seed=smoke_vast.SMOKE_SEED, prompt_id="pid-1",
+    filename_prefix="video/h3_smoke_lite_run", file="native_lite.mp4",
+    decoded_frames=124, has_audio=False, sha256="d" * 64, size=4321,
+):
+    """Build one verified generation record for manifest and lifecycle tests."""
+    return smoke_vast.Generation(
+        prompt=prompt,
+        seed=seed,
+        prompt_id=prompt_id,
+        filename_prefix=filename_prefix,
+        file=file,
+        decoded_frames=decoded_frames,
+        has_audio=has_audio,
+        sha256=sha256,
+        size=size,
+    )
 
 
 class FakeVast:
@@ -245,6 +295,50 @@ class GraphTest(unittest.TestCase):
             removed_paths={("14", "inputs", "audio")},
         )
 
+    def test_a_job_only_substitutes_prompt_seed_and_prefix(self):
+        allowed = {
+            ("6", "inputs", "prompt"),
+            ("10", "inputs", "noise_seed"),
+            ("15", "inputs", "filename_prefix"),
+        }
+        for scenario in ("lite", "full"):
+            with self.subTest(scenario=scenario):
+                extra = (
+                    {"image_name": "h3_smoke_ref_run.png"}
+                    if scenario == "full" else {}
+                )
+                first = smoke_vast.build_graph(
+                    scenario, "one", 1, "video/a", **extra
+                )
+                second = smoke_vast.build_graph(
+                    scenario, "two", 2, "video/b", **extra
+                )
+                smoke_vast.ensure_allowed_changes(first, second, allowed)
+                with self.assertRaisesRegex(
+                    smoke_vast.GraphError, "outside the allowed set"
+                ):
+                    smoke_vast.ensure_allowed_changes(
+                        first, second, allowed - {("6", "inputs", "prompt")}
+                    )
+                _id, first_prompt = smoke_vast._single_node(
+                    first, smoke_vast.SCENARIO_PROMPT_NODES[scenario]
+                )
+                _id, second_prompt = smoke_vast._single_node(
+                    second, smoke_vast.SCENARIO_PROMPT_NODES[scenario]
+                )
+                for key in set(first_prompt["inputs"]) - {"prompt"}:
+                    self.assertEqual(
+                        first_prompt["inputs"][key],
+                        second_prompt["inputs"][key],
+                    )
+                _id, first_steps = smoke_vast._single_node(
+                    first, "BasicScheduler"
+                )
+                _id, second_steps = smoke_vast._single_node(
+                    second, "BasicScheduler"
+                )
+                self.assertEqual(first_steps, second_steps)
+
     def test_unexpected_graph_mutation_is_rejected(self):
         original = json.loads(
             smoke_vast.preset_path("lite").read_text(encoding="utf-8")
@@ -406,6 +500,145 @@ class ConfigTest(unittest.TestCase):
                     make_args(tmp), {}, client
                 )
             self.assertEqual(client.create_calls, 0)
+
+
+class JobsConfigTest(unittest.TestCase):
+    """--jobs is parsed and validated before any Vast.ai call."""
+
+    def test_jobs_keep_their_order_and_accept_seed_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_jobs(tmp, [
+                {"prompt": "first creative", "seed": 0},
+                {"prompt": "second creative", "seed": 424242},
+            ])
+            config = make_config(tmp, jobs=str(path))
+            self.assertEqual(
+                [(job.index, job.prompt, job.seed) for job in config.jobs],
+                [(1, "first creative", 0), (2, "second creative", 424242)],
+            )
+            self.assertEqual(len(smoke_vast.plan_jobs(config)), 2)
+            self.assertTrue(smoke_vast.is_multi_job(config))
+
+    def test_equal_prompt_and_seed_are_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_jobs(tmp, [{"prompt": "same", "seed": 7}] * 2)
+            config = make_config(tmp, jobs=str(path))
+            self.assertEqual(
+                [job.seed for job in config.jobs], [7, 7]
+            )
+            self.assertEqual(
+                [job.index for job in config.jobs], [1, 2]
+            )
+
+    def test_a_legacy_run_plans_one_preset_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_config(tmp)
+            self.assertIsNone(config.jobs)
+            self.assertFalse(smoke_vast.is_multi_job(config))
+            planned = smoke_vast.plan_jobs(config)
+            self.assertEqual(len(planned), 1)
+            self.assertEqual(
+                planned[0].prompt, smoke_vast.SCENARIO_PROMPTS["lite"]
+            )
+            self.assertEqual(planned[0].seed, smoke_vast.SMOKE_SEED)
+
+    def test_bad_jobs_documents_are_rejected(self):
+        cases = [
+            ("missing", None, "cannot read the --jobs file"),
+            ("broken", "{", "not JSON"),
+            ("object", {"prompt": "p", "seed": 1}, "JSON array"),
+            ("empty", [], "must not be empty"),
+            ("scalar entry", [1], "not an object"),
+            ("null entry", [None], "not an object"),
+            ("no prompt", [{"seed": 1}], "non-empty prompt"),
+            ("blank prompt", [{"prompt": "   ", "seed": 1}],
+             "non-empty prompt"),
+            ("numeric prompt", [{"prompt": 5, "seed": 1}],
+             "non-empty prompt"),
+            ("no seed", [{"prompt": "p"}], "integer seed"),
+            ("string seed", [{"prompt": "p", "seed": "1"}], "integer seed"),
+            ("float seed", [{"prompt": "p", "seed": 1.5}], "integer seed"),
+            ("bool seed", [{"prompt": "p", "seed": True}], "integer seed"),
+            ("null seed", [{"prompt": "p", "seed": None}], "integer seed"),
+            ("negative seed", [{"prompt": "p", "seed": -1}], "negative seed"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, payload, message in cases:
+                with self.subTest(case=label):
+                    if payload is None:
+                        path = Path(tmp) / "absent-jobs.json"
+                    else:
+                        path = write_jobs(tmp, payload)
+                    with self.assertRaises(smoke_vast.ConfigError) as raised:
+                        make_config(tmp, jobs=str(path))
+                    self.assertIn(message, str(raised.exception))
+                    self.assertNotIn(str(Path(tmp)), str(raised.exception))
+
+    def test_a_bad_jobs_file_never_reaches_vast(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeVast()
+            path = write_jobs(tmp, [])
+            with self.assertRaises(smoke_vast.ConfigError):
+                smoke_vast.run_smoke(
+                    make_args(tmp, jobs=str(path)),
+                    {"VAST_API_KEY": API_KEY}, client,
+                )
+            self.assertEqual(client.create_calls, 0)
+            self.assertEqual(client.list_calls, 0)
+
+
+class ReferenceConfigTest(unittest.TestCase):
+    """--reference is read once, full only, and never re-encoded locally."""
+
+    def test_supported_images_are_read_byte_for_byte(self):
+        for name in ("ref.png", "ref.jpg", "ref.jpeg", "ref.webp", "REF.PNG"):
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    data = b"\x89PNG\r\n\x1a\n" + name.encode()
+                    path = write_reference(tmp, name, data)
+                    config = make_config(
+                        tmp, scenario="full", reference=str(path)
+                    )
+                    self.assertEqual(config.reference_data, data)
+                    self.assertEqual(
+                        config.reference_suffix, Path(name).suffix.lower()
+                    )
+                    self.assertEqual(
+                        config.reference_sha256,
+                        hashlib.sha256(data).hexdigest(),
+                    )
+                    self.assertNotIn(str(path), repr(config))
+
+    def test_lite_rejects_a_reference_before_reading_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(
+                smoke_vast.ConfigError,
+                "only allowed with --scenario full",
+            ):
+                make_config(
+                    tmp, scenario="lite",
+                    reference=str(Path(tmp) / "missing.png"),
+                )
+
+    def test_bad_reference_files_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "dir.png"
+            directory.mkdir()
+            cases = [
+                (Path(tmp) / "missing.png", "does not exist"),
+                (write_reference(tmp, "ref.gif"), "PNG, JPEG or WebP"),
+                (write_reference(tmp, "noext", b"x"), "PNG, JPEG or WebP"),
+                (write_reference(tmp, "empty.png", b""), "empty"),
+                (directory, "directory"),
+            ]
+            for path, message in cases:
+                with self.subTest(path=path.name):
+                    with self.assertRaises(smoke_vast.ConfigError) as raised:
+                        make_config(
+                            tmp, scenario="full", reference=str(path)
+                        )
+                    self.assertIn(message, str(raised.exception))
+                    self.assertNotIn(str(Path(tmp)), str(raised.exception))
 
 
 class OfferTest(unittest.TestCase):
@@ -678,7 +911,21 @@ class PromptTest(unittest.TestCase):
         )
         self.assertIn(b'name="image"', call["data"])
         self.assertIn(b'filename="h3_smoke_ref.png"', call["data"])
+        self.assertIn(b"Content-Type: image/png", call["data"])
         self.assertIn(png, call["data"])
+
+    def test_upload_image_uses_the_reference_content_type(self):
+        fake = FakeHttp([
+            (200, b'{"name": "ref.webp", "subfolder": ""}', {}),
+        ])
+        with mock.patch.object(smoke_vast, "http_request", fake):
+            name = smoke_vast.upload_reference(
+                "http://x", b"webp-bytes", filename="ref.webp",
+                content_type="image/webp",
+            )
+        self.assertEqual(name, "ref.webp")
+        self.assertIn(b"Content-Type: image/webp", fake.calls[0]["data"])
+        self.assertIn(b'filename="ref.webp"', fake.calls[0]["data"])
 
 
 class ArtifactTest(unittest.TestCase):
@@ -728,10 +975,12 @@ class GenerateTest(unittest.TestCase):
             config = make_config(tmp, scenario="full", offer_id=None)
             with mock.patch.object(smoke_vast, "http_request", fake), \
                     mock.patch.object(smoke_vast, "run_ssh", ssh):
-                generation = smoke_vast.generate_video(
+                generations = smoke_vast.generate_video(
                     config, "http://127.0.0.1:18188", dict(INSTANCE),
                     smoke_vast._now() + 60,
                 )
+            self.assertEqual(len(generations), 1)
+            generation = generations[0]
             reference = Path(tmp) / "out" / "reference.png"
             self.assertTrue(reference.is_file())
             graph = json.loads(
@@ -740,6 +989,10 @@ class GenerateTest(unittest.TestCase):
             self.assertEqual(graph["16"]["inputs"]["image"],
                              "h3_smoke_ref.png")
             self.assertEqual(generation.prompt_id, "pid-1")
+            self.assertEqual(generation.prompt,
+                             smoke_vast.SCENARIO_PROMPTS["full"])
+            self.assertEqual(generation.seed, smoke_vast.SMOKE_SEED)
+            self.assertEqual(generation.file, "native_full.mp4")
             self.assertEqual(generation.decoded_frames, 124)
             self.assertTrue(generation.has_audio)
             self.assertEqual(generation.sha256, sha)
@@ -755,6 +1008,376 @@ class GenerateTest(unittest.TestCase):
             self.assertTrue(
                 (Path(tmp) / "out" / "native_full.mp4").is_file()
             )
+
+
+def history_entry(prompt_id, filename):
+    """Return one completed history document for a prompt id."""
+    return {
+        prompt_id: {
+            "status": {"completed": True, "status_str": "success"},
+            "outputs": {"15": {"images": [{
+                "filename": filename,
+                "subfolder": "video",
+                "type": "output",
+            }]}},
+        },
+    }
+
+
+def decode_result(video, has_audio, frames=124):
+    """Return a completed remote PyAV decode for one MP4."""
+    return subprocess.CompletedProcess(
+        args=[], returncode=0,
+        stdout=json.dumps({
+            "decoded_frames": frames,
+            "has_audio": has_audio,
+            "sha256": hashlib.sha256(video).hexdigest(),
+        }).encode(),
+        stderr=b"",
+    )
+
+
+class MultiJobGenerateTest(unittest.TestCase):
+    """Job artefacts, the shared reference and per-job verification."""
+
+    def _run(self, tmp, scenario, jobs, videos, audios, reference=None,
+             upload_name=None, frames=None):
+        path = write_jobs(tmp, jobs)
+        overrides = {"scenario": scenario, "jobs": str(path)}
+        if reference is not None:
+            overrides["reference"] = str(reference)
+        config = make_config(tmp, **overrides)
+        upload_name = upload_name or "h3_smoke_ref_run.png"
+        responses = []
+        if scenario == "full":
+            responses.append((
+                200,
+                json.dumps({"name": upload_name, "subfolder": ""}).encode(),
+                {},
+            ))
+        for index, video in enumerate(videos, start=1):
+            prompt_id = f"pid-{index}"
+            responses.extend([
+                (200, json.dumps({"prompt_id": prompt_id}).encode(), {}),
+                (200, json.dumps(history_entry(
+                    prompt_id, f"MiniMax_{index:05d}_.mp4"
+                )).encode(), {}),
+                (200, video, {}),
+            ])
+        fake = FakeHttp(responses)
+        counts = frames or [124] * len(videos)
+        ssh = mock.Mock(side_effect=[
+            decode_result(video, audio, count)
+            for video, audio, count in zip(videos, audios, counts)
+        ])
+        with mock.patch.object(smoke_vast, "http_request", fake), \
+                mock.patch.object(smoke_vast, "run_ssh", ssh):
+            generations = smoke_vast.generate_video(
+                config, "http://127.0.0.1:18188", dict(INSTANCE),
+                smoke_vast._now() + 600,
+            )
+        return generations, fake, ssh, Path(tmp) / "out", config
+
+    def test_two_lite_jobs_keep_their_own_graph_mp4_and_prefix(self):
+        jobs = [
+            {"prompt": "first creative", "seed": 0},
+            {"prompt": "second creative", "seed": 424242},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            generations, fake, ssh, out, _config = self._run(
+                tmp, "lite", jobs, [MP4, MP4_B], [False, False]
+            )
+            self.assertEqual(len(generations), 2)
+            first, second = generations
+            self.assertEqual(
+                (first.prompt, first.seed), ("first creative", 0)
+            )
+            self.assertEqual(
+                (second.prompt, second.seed), ("second creative", 424242)
+            )
+            self.assertEqual(first.file, "native_lite_01.mp4")
+            self.assertEqual(second.file, "native_lite_02.mp4")
+            self.assertEqual(
+                (out / "native_lite_01.mp4").read_bytes(), MP4
+            )
+            self.assertEqual(
+                (out / "native_lite_02.mp4").read_bytes(), MP4_B
+            )
+            self.assertEqual(
+                first.sha256, hashlib.sha256(MP4).hexdigest()
+            )
+            self.assertEqual(
+                second.sha256, hashlib.sha256(MP4_B).hexdigest()
+            )
+            self.assertEqual((first.size, second.size),
+                             (len(MP4), len(MP4_B)))
+            self.assertFalse((out / "native_lite.mp4").exists())
+            self.assertFalse((out / "graph.json").exists())
+            graphs = [
+                json.loads((out / f"graph_0{index}.json").read_text())
+                for index in (1, 2)
+            ]
+            self.assertEqual(
+                graphs[0]["6"]["inputs"]["prompt"], "first creative"
+            )
+            self.assertEqual(
+                graphs[1]["6"]["inputs"]["prompt"], "second creative"
+            )
+            self.assertEqual(graphs[0]["10"]["inputs"]["noise_seed"], 0)
+            self.assertEqual(
+                graphs[1]["10"]["inputs"]["noise_seed"], 424242
+            )
+            prefix_1 = graphs[0]["15"]["inputs"]["filename_prefix"]
+            prefix_2 = graphs[1]["15"]["inputs"]["filename_prefix"]
+            self.assertNotEqual(prefix_1, prefix_2)
+            self.assertEqual(prefix_1, first.filename_prefix)
+            self.assertEqual(
+                prefix_1.rsplit("_", 1)[0], prefix_2.rsplit("_", 1)[0]
+            )
+            self.assertTrue(prefix_1.endswith("_01"))
+            self.assertTrue(prefix_2.endswith("_02"))
+            for graph in graphs:
+                create = next(
+                    node for node in graph.values()
+                    if node["class_type"] == "CreateVideo"
+                )
+                self.assertNotIn("audio", create["inputs"])
+                self.assertEqual(
+                    graph["6"]["inputs"]["width"], 544
+                )
+                self.assertEqual(
+                    graph["6"]["inputs"]["length"], 124
+                )
+                self.assertNotIn(
+                    "VAEDecodeAudio",
+                    [node["class_type"] for node in graph.values()],
+                )
+            views = [
+                urllib.parse.unquote(call["url"])
+                for call in fake.calls if "/view?" in call["url"]
+            ]
+            self.assertEqual(len(views), 2)
+            self.assertIn("MiniMax_00001_.mp4", views[0])
+            self.assertIn("MiniMax_00002_.mp4", views[1])
+            self.assertEqual(
+                [call.kwargs["stdin"] for call in ssh.call_args_list],
+                [MP4, MP4_B],
+            )
+
+    def test_two_full_jobs_share_one_uploaded_reference(self):
+        reference_data = b"\x89PNG\r\n\x1a\nreal-reference"
+        with tempfile.TemporaryDirectory() as tmp:
+            reference = write_reference(tmp, "woman.jpg", reference_data)
+            jobs = [
+                {"prompt": "in <Picture 1> on a balcony", "seed": 3},
+                {"prompt": "in <Picture 1> in a kitchen", "seed": 4},
+            ]
+            generations, fake, ssh, out, config = self._run(
+                tmp, "full", jobs, [MP4, MP4_B], [True, True],
+                reference=reference,
+                upload_name="h3_smoke_ref_0123456789.jpg",
+            )
+            uploads = [
+                call for call in fake.calls
+                if call["url"].endswith("/upload/image")
+            ]
+            self.assertEqual(len(uploads), 1)
+            self.assertIn(reference_data, uploads[0]["data"])
+            self.assertIn(b"Content-Type: image/jpeg", uploads[0]["data"])
+            self.assertRegex(
+                uploads[0]["data"],
+                rb'filename="h3_smoke_ref_[0-9a-f]{10}\.jpg"',
+            )
+            graphs = [
+                json.loads((out / f"graph_0{index}.json").read_text())
+                for index in (1, 2)
+            ]
+            for graph in graphs:
+                self.assertEqual(
+                    graph["16"]["inputs"]["image"],
+                    "h3_smoke_ref_0123456789.jpg",
+                )
+                self.assertEqual(
+                    graph["6"]["inputs"]["ref_images.ref_image_0"],
+                    ["16", 0],
+                )
+                self.assertEqual(graph["14"]["inputs"]["audio"], ["13", 0])
+                self.assertEqual(
+                    graph["4"]["inputs"]["vae_name"],
+                    "minimax_h3_audio_vae_fp32.safetensors",
+                )
+            self.assertNotEqual(
+                graphs[0]["6"]["inputs"]["prompt"],
+                graphs[1]["6"]["inputs"]["prompt"],
+            )
+            self.assertTrue(all(item.has_audio for item in generations))
+            self.assertEqual(
+                config.reference_sha256,
+                hashlib.sha256(reference_data).hexdigest(),
+            )
+            for index in (1, 2):
+                text = (out / f"graph_0{index}.json").read_text()
+                self.assertNotIn(str(reference), text)
+            self.assertFalse((out / "reference.png").exists())
+            self.assertEqual(len(ssh.call_args_list), 2)
+
+    def test_identical_jobs_still_get_unique_artifacts(self):
+        jobs = [
+            {"prompt": "same prompt", "seed": 7},
+            {"prompt": "same prompt", "seed": 7},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            generations, _fake, _ssh, out, _config = self._run(
+                tmp, "lite", jobs, [MP4, MP4_B], [False, False]
+            )
+            self.assertNotEqual(
+                generations[0].filename_prefix,
+                generations[1].filename_prefix,
+            )
+            self.assertNotEqual(
+                generations[0].file, generations[1].file
+            )
+            self.assertNotEqual(
+                generations[0].prompt_id, generations[1].prompt_id
+            )
+            self.assertTrue((out / "graph_01.json").is_file())
+            self.assertTrue((out / "graph_02.json").is_file())
+            self.assertTrue((out / "native_lite_01.mp4").is_file())
+            self.assertTrue((out / "native_lite_02.mp4").is_file())
+
+    def test_a_second_job_must_pass_its_own_decode_and_audio_check(self):
+        jobs = [
+            {"prompt": "one", "seed": 1},
+            {"prompt": "two", "seed": 2},
+        ]
+        cases = [
+            ([False, True], None, "has_audio=True"),
+            ([False, False], [124, 123], "decoded 123 frames"),
+        ]
+        for audios, frames, message in cases:
+            with self.subTest(message=message):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaisesRegex(
+                        smoke_vast.SmokeError, message
+                    ):
+                        self._run(
+                            tmp, "lite", jobs, [MP4, MP4_B], audios,
+                            frames=frames,
+                        )
+                    out = Path(tmp) / "out"
+                    self.assertEqual(
+                        (out / "native_lite_01.mp4").read_bytes(), MP4
+                    )
+                    self.assertFalse((out / "manifest.json").exists())
+
+
+class ManifestTest(unittest.TestCase):
+    """The manifest records jobs in order and never a local path."""
+
+    def _multi_config(self, tmp, **overrides):
+        path = write_jobs(tmp, [
+            {"prompt": "one", "seed": 1},
+            {"prompt": "two", "seed": 2},
+        ])
+        return make_config(tmp, jobs=str(path), **overrides)
+
+    def _pair(self):
+        return [
+            make_generation(
+                prompt="one", seed=1, prompt_id="pid-1",
+                filename_prefix="video/h3_smoke_full_run_01",
+                file="native_full_01.mp4", has_audio=True,
+                sha256="a" * 64, size=111,
+            ),
+            make_generation(
+                prompt="two", seed=2, prompt_id="pid-2",
+                filename_prefix="video/h3_smoke_full_run_02",
+                file="native_full_02.mp4", has_audio=True,
+                sha256="b" * 64, size=222,
+            ),
+        ]
+
+    def test_multi_job_manifest_lists_each_job_in_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reference = write_reference(tmp)
+            config = self._multi_config(
+                tmp, scenario="full", reference=str(reference)
+            )
+            manifest = smoke_vast.render_manifest(
+                config, self._pair(), 5, 77, 1.5, 9.25
+            )
+            self.assertEqual(
+                set(manifest), JOB_MANIFEST_KEYS | {"reference_sha256"}
+            )
+            self.assertEqual(manifest["scenario"], "full")
+            self.assertEqual(manifest["image"], smoke_vast.DEFAULT_IMAGE)
+            self.assertEqual(manifest["digest"], DIGEST)
+            self.assertEqual(manifest["offer_id"], 5)
+            self.assertEqual(manifest["instance_id"], 77)
+            self.assertEqual(manifest["boot_s"], 1.5)
+            self.assertEqual(manifest["wall_s"], 9.25)
+            self.assertEqual(set(manifest["jobs"][0]), JOB_KEYS)
+            self.assertEqual(
+                [job["prompt"] for job in manifest["jobs"]],
+                ["one", "two"],
+            )
+            self.assertEqual(
+                [job["seed"] for job in manifest["jobs"]], [1, 2]
+            )
+            self.assertEqual(
+                [job["prompt_id"] for job in manifest["jobs"]],
+                ["pid-1", "pid-2"],
+            )
+            self.assertEqual(
+                [job["file"] for job in manifest["jobs"]],
+                ["native_full_01.mp4", "native_full_02.mp4"],
+            )
+            self.assertEqual(
+                [job["sha256"] for job in manifest["jobs"]],
+                ["a" * 64, "b" * 64],
+            )
+            self.assertEqual(
+                [job["bytes"] for job in manifest["jobs"]], [111, 222]
+            )
+            self.assertEqual(
+                manifest["reference_sha256"],
+                hashlib.sha256(reference.read_bytes()).hexdigest(),
+            )
+            text = json.dumps(manifest)
+            self.assertNotIn(str(reference), text)
+            self.assertNotIn(str(Path(tmp)), text)
+
+    def test_the_reference_key_is_absent_without_a_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._multi_config(tmp, scenario="lite")
+            manifest = smoke_vast.render_manifest(
+                config, self._pair(), 5, 77, 1.0, 2.0
+            )
+            self.assertEqual(set(manifest), JOB_MANIFEST_KEYS)
+            self.assertNotIn("reference_sha256", manifest)
+
+    def test_a_legacy_run_keeps_the_flat_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_config(tmp)
+            generation = make_generation()
+            manifest = smoke_vast.render_manifest(
+                config, [generation], 5, 77, 2.0, 20.0
+            )
+            self.assertEqual(set(manifest), MANIFEST_KEYS)
+            self.assertEqual(manifest["prompt"], config.prompt)
+            self.assertEqual(manifest["seed"], config.seed)
+            self.assertEqual(manifest["prompt_id"], generation.prompt_id)
+            self.assertEqual(manifest["decoded_frames"], 124)
+            self.assertEqual(manifest["bytes"], generation.size)
+            self.assertNotIn("jobs", manifest)
+
+    def test_a_result_count_mismatch_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._multi_config(tmp)
+            with self.assertRaisesRegex(smoke_vast.SmokeError, "for 2 job"):
+                smoke_vast.render_manifest(
+                    config, [make_generation()], 5, 77, 1.0, 2.0
+                )
 
 
 class RemoteDecodeTest(unittest.TestCase):
@@ -859,13 +1482,12 @@ class CleanupTest(unittest.TestCase):
                          "gpu_name": "RTX 4090"}],
                 sticky=True,
             )
-            generation = smoke_vast.Generation(
-                prompt_id="pid", decoded_frames=124, has_audio=False,
-                sha256="c" * 64, size=123,
+            generation = make_generation(
+                prompt_id="pid", has_audio=False, sha256="c" * 64, size=123,
             )
             tunnel = FakeTunnel()
             stderr = io.StringIO()
-            patches = success_patches(generation, tunnel)
+            patches = success_patches([generation], tunnel)
             with mock.patch.multiple(smoke_vast, **patches), \
                     mock.patch.object(smoke_vast, "_sleep"), \
                     redirect_stderr(stderr):
@@ -886,14 +1508,14 @@ class CleanupTest(unittest.TestCase):
 class LifecycleTest(unittest.TestCase):
     """Success, every failure stage and the manifest contract."""
 
-    def _run_success(self, tmp, scenario="lite"):
-        args = make_args(tmp, scenario=scenario, offer_id=None)
+    def _run_success(self, tmp, scenario="lite", **overrides):
+        args = make_args(tmp, scenario=scenario, offer_id=None, **overrides)
         client = FakeVast(
             offers=[{"id": 5, "dph_total": 0.5, "gpu_name": "RTX 4090"}]
         )
-        generation = smoke_vast.Generation(
-            prompt_id="pid-1", decoded_frames=124,
-            has_audio=scenario == "full", sha256="d" * 64, size=4321,
+        generation = make_generation(
+            prompt_id="pid-1", has_audio=scenario == "full",
+            sha256="d" * 64, size=4321,
         )
         tunnel = FakeTunnel()
         out = Path(tmp) / "out"
@@ -903,7 +1525,7 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual(saved["instance_id"], 77)
             return dict(INSTANCE)
 
-        patches = success_patches(generation, tunnel)
+        patches = success_patches([generation], tunnel)
         patches["wait_for_instance"] = mock.Mock(side_effect=wait_instance)
         with mock.patch.multiple(smoke_vast, **patches):
             code = smoke_vast.run_smoke(
@@ -981,9 +1603,9 @@ class LifecycleTest(unittest.TestCase):
                     )
                     tunnel = FakeTunnel()
                     patches = success_patches(
-                        smoke_vast.Generation(
-                            "pid", 124, False, "e" * 64, 1
-                        ),
+                        [make_generation(
+                            prompt_id="pid", sha256="e" * 64, size=1,
+                        )],
                         tunnel,
                     )
                     patches[function] = mock.Mock(
@@ -1011,7 +1633,7 @@ class LifecycleTest(unittest.TestCase):
                          "gpu_name": "RTX 4090"}]
             )
             patches = success_patches(
-                smoke_vast.Generation("pid", 124, False, "e" * 64, 1),
+                [make_generation(prompt_id="pid", sha256="e" * 64, size=1)],
                 FakeTunnel(),
             )
             patches["generate_video"] = mock.Mock(
@@ -1032,7 +1654,7 @@ class LifecycleTest(unittest.TestCase):
                          "gpu_name": "RTX 4090"}]
             )
             patches = success_patches(
-                smoke_vast.Generation("pid", 124, False, "e" * 64, 1),
+                [make_generation(prompt_id="pid", sha256="e" * 64, size=1)],
                 FakeTunnel(),
             )
             patches["generate_video"] = mock.Mock(
@@ -1059,7 +1681,7 @@ class LifecycleTest(unittest.TestCase):
             )
             stderr = io.StringIO()
             patches = success_patches(
-                smoke_vast.Generation("pid", 124, False, "e" * 64, 1),
+                [make_generation(prompt_id="pid", sha256="e" * 64, size=1)],
                 FakeTunnel(),
             )
             with mock.patch.multiple(smoke_vast, **patches), \
@@ -1073,6 +1695,130 @@ class LifecycleTest(unittest.TestCase):
             self.assertNotIn(API_KEY, stderr.getvalue())
 
 
+class MultiJobLifecycleTest(unittest.TestCase):
+    """Two jobs are one instance, one tunnel, one boot and one cleanup."""
+
+    def test_two_jobs_share_one_instance_tunnel_and_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reference = write_reference(tmp)
+            jobs = write_jobs(tmp, [
+                {"prompt": "balcony", "seed": 3},
+                {"prompt": "kitchen", "seed": 4},
+            ])
+            args = make_args(
+                tmp, scenario="full", offer_id=None,
+                jobs=str(jobs), reference=str(reference),
+            )
+            client = FakeVast(
+                offers=[{"id": 5, "dph_total": 0.5,
+                         "gpu_name": "RTX 4090"}]
+            )
+            generations = [
+                make_generation(
+                    prompt="balcony", seed=3, prompt_id="pid-1",
+                    filename_prefix="video/h3_smoke_full_run_01",
+                    file="native_full_01.mp4", has_audio=True,
+                ),
+                make_generation(
+                    prompt="kitchen", seed=4, prompt_id="pid-2",
+                    filename_prefix="video/h3_smoke_full_run_02",
+                    file="native_full_02.mp4", has_audio=True,
+                ),
+            ]
+            tunnel = FakeTunnel()
+            patches = success_patches(generations, tunnel)
+            with mock.patch.multiple(smoke_vast, **patches):
+                code = smoke_vast.run_smoke(
+                    args, {"VAST_API_KEY": API_KEY}, client
+                )
+            out = Path(tmp) / "out"
+            self.assertEqual(code, 0)
+            self.assertEqual(client.create_calls, 1)
+            self.assertEqual(patches["open_tunnel"].call_count, 1)
+            self.assertEqual(patches["wait_for_instance"].call_count, 1)
+            self.assertEqual(patches["wait_for_ssh"].call_count, 1)
+            self.assertEqual(patches["generate_video"].call_count, 1)
+            self.assertTrue(tunnel.stopped)
+            self.assertEqual(client.deleted, [77])
+            self.assertEqual(client.instances, [])
+            manifest = json.loads((out / "manifest.json").read_text())
+            self.assertEqual(
+                set(manifest), JOB_MANIFEST_KEYS | {"reference_sha256"}
+            )
+            self.assertEqual(manifest["instance_id"], 77)
+            self.assertEqual(manifest["offer_id"], 5)
+            self.assertEqual(
+                [job["prompt"] for job in manifest["jobs"]],
+                ["balcony", "kitchen"],
+            )
+            self.assertEqual(
+                [job["file"] for job in manifest["jobs"]],
+                ["native_full_01.mp4", "native_full_02.mp4"],
+            )
+            self.assertEqual(
+                manifest["reference_sha256"],
+                hashlib.sha256(reference.read_bytes()).hexdigest(),
+            )
+            text = (out / "manifest.json").read_text()
+            self.assertNotIn(API_KEY, text)
+            self.assertNotIn(str(reference), text)
+
+    def test_a_second_job_failure_keeps_the_first_mp4_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = write_jobs(tmp, [
+                {"prompt": "one", "seed": 1},
+                {"prompt": "two", "seed": 2},
+            ])
+            args = make_args(
+                tmp, scenario="lite", offer_id=None, jobs=str(jobs)
+            )
+            client = FakeVast(
+                offers=[{"id": 5, "dph_total": 0.5,
+                         "gpu_name": "RTX 4090"}]
+            )
+            fake = FakeHttp([
+                (200, b'{"prompt_id": "pid-1"}', {}),
+                (200, json.dumps(history_entry(
+                    "pid-1", "MiniMax_00001_.mp4"
+                )).encode(), {}),
+                (200, MP4, {}),
+                smoke_vast.HttpError(
+                    500, "http://x/prompt", b'{"error": "boom"}'
+                ),
+            ])
+            ssh = mock.Mock(return_value=decode_result(MP4, False))
+            tunnel = FakeTunnel()
+            patches = {
+                "wait_for_instance": mock.Mock(return_value=dict(INSTANCE)),
+                "wait_for_ssh": mock.Mock(),
+                "open_tunnel": mock.Mock(return_value=tunnel),
+                "wait_for_comfy": mock.Mock(),
+            }
+            with mock.patch.multiple(smoke_vast, **patches), \
+                    mock.patch.object(smoke_vast, "http_request", fake), \
+                    mock.patch.object(smoke_vast, "run_ssh", ssh):
+                code = smoke_vast.run_smoke(
+                    args, {"VAST_API_KEY": API_KEY}, client
+                )
+            out = Path(tmp) / "out"
+            self.assertEqual(code, 1)
+            self.assertEqual(client.create_calls, 1)
+            self.assertEqual(len(fake.calls), 4)
+            self.assertTrue(tunnel.stopped)
+            self.assertEqual(client.deleted, [77])
+            self.assertEqual(client.instances, [])
+            self.assertEqual(
+                (out / "native_lite_01.mp4").read_bytes(), MP4
+            )
+            self.assertTrue((out / "graph_01.json").is_file())
+            self.assertFalse((out / "native_lite_02.mp4").exists())
+            self.assertFalse((out / "manifest.json").exists())
+            failure = json.loads((out / "failure.json").read_text())
+            self.assertEqual(failure["stage"], "generate")
+            self.assertIn("500", failure["error"])
+            self.assertNotIn(API_KEY, failure["error"])
+
+
 class CliTest(unittest.TestCase):
     """The CLI exposes every documented option and every scenario."""
 
@@ -1081,7 +1827,7 @@ class CliTest(unittest.TestCase):
         for token in (
             "--scenario", "lite", "full", "--digest", "--image",
             "--offer-id", "--gpu-names", "--ssh-key", "--disk",
-            "--ttl-min", "--http-port", "--out",
+            "--ttl-min", "--http-port", "--out", "--jobs", "--reference",
         ):
             self.assertIn(token, help_text)
         with redirect_stdout(io.StringIO()):
@@ -1101,15 +1847,28 @@ class CliTest(unittest.TestCase):
             with redirect_stderr(io.StringIO()):
                 parser.parse_args(["--scenario", "lite", "--digest", DIGEST])
 
+    def test_jobs_and_reference_are_parsed(self):
+        args = smoke_vast.build_parser().parse_args([
+            "--scenario", "full", "--digest", DIGEST, "--out", "/tmp/x",
+            "--jobs", "/tmp/jobs.json", "--reference", "/tmp/ref.png",
+        ])
+        self.assertEqual(args.jobs, "/tmp/jobs.json")
+        self.assertEqual(args.reference, "/tmp/ref.png")
+        default = smoke_vast.build_parser().parse_args([
+            "--scenario", "lite", "--digest", DIGEST, "--out", "/tmp/x",
+        ])
+        self.assertIsNone(default.jobs)
+        self.assertIsNone(default.reference)
 
-def success_patches(generation, tunnel):
+
+def success_patches(generations, tunnel):
     """Return module patches that make the paid lifecycle offline."""
     return {
         "wait_for_instance": mock.Mock(return_value=dict(INSTANCE)),
         "wait_for_ssh": mock.Mock(),
         "open_tunnel": mock.Mock(return_value=tunnel),
         "wait_for_comfy": mock.Mock(),
-        "generate_video": mock.Mock(return_value=generation),
+        "generate_video": mock.Mock(return_value=list(generations)),
     }
 
 
