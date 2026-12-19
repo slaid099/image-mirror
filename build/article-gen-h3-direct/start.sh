@@ -15,21 +15,18 @@ if [ "${1:-}" = "verify" ]; then
     exit 0
 fi
 
-# SSH is key-only. Nothing is baked in; the key arrives at runtime.
-if [ -n "${SSH_PUBLIC_KEY:-}" ]; then
-    mkdir -p /root/.ssh
-    chmod 700 /root/.ssh
-    printf '%s\n' "$SSH_PUBLIC_KEY" >> /root/.ssh/authorized_keys
-    chmod 600 /root/.ssh/authorized_keys
-fi
-
-/usr/sbin/sshd
-echo "--- SSH started (key-only) ---"
-
-# One-time local join of the split DiT and text encoder. The helper verifies the
-# joined bytes, removes the parts and never downloads anything.
-echo "--- Joining and verifying baked MiniMax H3 Direct INT8 weights ---"
-python3 /usr/local/bin/verify_h3_weights.py --join-parts
+# Join the split DiT and text encoder (GHCR layer limit) before ComfyUI starts.
+for model in \
+    diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors \
+    text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors; do
+    base="/workspace/ComfyUI/models/$model"
+    if [ -f "$base.part00" ]; then
+        echo "--- Joining $model ---"
+        cat "$base".part?? > "$base.tmp"
+        mv "$base.tmp" "$base"
+        rm -f "$base".part??
+    fi
+done
 
 cd /workspace/ComfyUI
 echo "--- Starting ComfyUI (offline) ---"

@@ -3,9 +3,9 @@
 
 The image never downloads weights. The GHCR weight layers carry the DiT and the
 text encoder as ``.part00``, ``.part01``, ... segments and the VAE as one full
-file. ``verify`` hashes the segments as a stream and never allocates a copy; a
-normal start joins the segments once, verifies the joined bytes and removes the
-segments. Any foreign, missing or out-of-order segment fails closed.
+file. ``verify`` hashes the segments as a stream and never allocates a copy;
+its ``--join-parts`` mode remains available for manual recovery. Any foreign,
+missing or out-of-order segment fails closed.
 """
 
 import argparse

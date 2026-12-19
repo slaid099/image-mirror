@@ -1,10 +1,10 @@
-name: Build article-gen:h3-direct-int8-v1
+name: Build article-gen:h3-direct-int8-v2
 
 on:
   workflow_dispatch:
     inputs:
       cleanup_only:
-        description: Delete only the temporary h3-direct-int8-v1-runtime package version
+        description: Delete only the temporary h3-direct-int8-v2-runtime package version
         type: boolean
         default: false
 
@@ -18,14 +18,14 @@ concurrency:
 
 jobs:
   build:
-    name: article-gen:h3-direct-int8-v1
+    name: article-gen:h3-direct-int8-v2
     if: ${{ !inputs.cleanup_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
       GHCR_PAT: ${{ secrets.GHCR_PAT }}
-      IMAGE: ghcr.io/slaid099/article-gen:h3-direct-int8-v1
-      RUNTIME_IMAGE: ghcr.io/slaid099/article-gen:h3-direct-int8-v1-runtime
+      IMAGE: ghcr.io/slaid099/article-gen:h3-direct-int8-v2
+      RUNTIME_IMAGE: ghcr.io/slaid099/article-gen:h3-direct-int8-v2-runtime
       H3_WEIGHTS_IMAGE: ghcr.io/slaid099/article-gen:h3ming-h3-weights
     steps:
       - name: Checkout
@@ -84,6 +84,7 @@ jobs:
             ghcr.io/slaid099/article-gen:h3ming-h3-weights \
             ghcr.io/slaid099/article-gen:zimage \
             ghcr.io/slaid099/article-gen:qwen21-turbo-int8-v1 \
+            ghcr.io/slaid099/article-gen:h3-direct-int8-v1 \
             ghcr.io/slaid099/video-gen-2:ltx-2.5; do
             file="$(printf '%s' "$tag" | tr '/:' '__')"
             if docker buildx imagetools inspect --raw "$tag" \
@@ -117,10 +118,10 @@ jobs:
         run: |
           python3 build/article-gen-h3-direct/merge_h3_direct.py \
             --registry ghcr \
-            --runtime-tag h3-direct-int8-v1-runtime \
+            --runtime-tag h3-direct-int8-v2-runtime \
             --h3-tag h3ming-h3-weights \
             --h3-digest "${{ steps.weights.outputs.digest }}" \
-            --target-tag h3-direct-int8-v1 \
+            --target-tag h3-direct-int8-v2 \
             --h3-layers 8 \
             --check-only
 
@@ -143,10 +144,10 @@ jobs:
           fi
           python3 build/article-gen-h3-direct/merge_h3_direct.py \
             --registry ghcr \
-            --runtime-tag h3-direct-int8-v1-runtime \
+            --runtime-tag h3-direct-int8-v2-runtime \
             --h3-tag h3ming-h3-weights \
             --h3-digest "${{ steps.weights.outputs.digest }}" \
-            --target-tag h3-direct-int8-v1 \
+            --target-tag h3-direct-int8-v2 \
             --h3-layers 8
           echo "FINAL_PUBLISHED=1" >>"$GITHUB_ENV"
           docker buildx imagetools inspect "$IMAGE"
@@ -381,7 +382,10 @@ jobs:
           for needle in ("huggingface.co", "civitai", "pip install", "curl "):
               assert needle not in start_script, needle
           assert "--allow-parts" in start_script
-          assert "--join-parts" in start_script
+          assert "--join-parts" not in start_script
+          assert ".part??" in start_script
+          assert "sha256" not in start_script
+          assert "sshd" not in start_script
           assert Path("/usr/local/bin/verify_h3_weights.py").is_file()
 
           assert not (workspace / "h3-official-prompts.json").exists()
@@ -466,8 +470,8 @@ jobs:
 
           package_version_path="/users/slaid099/packages/container/article-gen/versions"
           package_settings_url="https://github.com/users/slaid099/packages/container/article-gen/settings"
-          final_tag="h3-direct-int8-v1"
-          runtime_tag="h3-direct-int8-v1-runtime"
+          final_tag="h3-direct-int8-v2"
+          runtime_tag="h3-direct-int8-v2-runtime"
 
           versions_file="$(mktemp)"
           page_file="$(mktemp)"
@@ -652,8 +656,8 @@ jobs:
 
           package_version_path="/users/slaid099/packages/container/article-gen/versions"
           package_settings_url="https://github.com/users/slaid099/packages/container/article-gen/settings"
-          final_tag="h3-direct-int8-v1"
-          runtime_tag="h3-direct-int8-v1-runtime"
+          final_tag="h3-direct-int8-v2"
+          runtime_tag="h3-direct-int8-v2-runtime"
 
           versions_file="$(mktemp)"
           page_file="$(mktemp)"
@@ -776,7 +780,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "## article-gen:h3-direct-int8-v1"
+            echo "## article-gen:h3-direct-int8-v2"
             echo ""
             echo "CPU and offline validation only."
             echo "Generations, GPU runs, VRAM, speed and quality were not tested."
@@ -798,8 +802,8 @@ jobs:
 
           package_version_path="/users/slaid099/packages/container/article-gen/versions"
           package_settings_url="https://github.com/users/slaid099/packages/container/article-gen/settings"
-          final_tag="h3-direct-int8-v1"
-          runtime_tag="h3-direct-int8-v1-runtime"
+          final_tag="h3-direct-int8-v2"
+          runtime_tag="h3-direct-int8-v2-runtime"
 
           versions_file="$(mktemp)"
           page_file="$(mktemp)"
